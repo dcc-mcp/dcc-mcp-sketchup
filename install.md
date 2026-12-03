@@ -6,7 +6,7 @@ default and uses stable exit codes: `0` success, `10` preflight, `20` acquire, `
 
 ## Requirements
 
-- SketchUp Desktop 2021 or newer on Windows or macOS.
+- SketchUp Desktop 2021–2026 on Windows or macOS, as declared in the current compatibility matrix. Versions outside that matrix are not accepted.
 - Python 3.9 or newer containing `dcc-mcp-sketchup` and
   `dcc-mcp-core>=0.20.36,<1.0.0`.
 - A versioned per-user SketchUp profile created by starting the selected SketchUp version once.
