@@ -60,6 +60,11 @@ jobs:
       - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1
         with:
           ruby-version: ${{ matrix.ruby }}
+          # The Ruby contract tests run against in-memory API fakes and need no
+          # native extensions, so skip the Windows toolchain download. The
+          # pinned action resolves the msys2 bundle from a floating "latest"
+          # release, which has broken CI when that release rotated its assets.
+          windows-toolchain: none
       - name: Check Ruby syntax
         run: >-
           ruby -e 'Dir["{src/dcc_mcp_sketchup/sketchup_plugin,tests/ruby}/**/*.rb"].sort.each { |file| abort("syntax failed: #{file}") unless system(RbConfig.ruby, "-c", file) }'
