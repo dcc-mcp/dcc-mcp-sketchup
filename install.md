@@ -6,7 +6,7 @@ default and uses stable exit codes: `0` success, `10` preflight, `20` acquire, `
 
 ## Requirements
 
-- SketchUp Desktop 2021 or newer on Windows or macOS.
+- SketchUp Desktop 2021–2026 on Windows or macOS, as declared in the current compatibility matrix. Versions outside that matrix are not accepted.
 - Python 3.9 or newer containing `dcc-mcp-sketchup` and
   `dcc-mcp-core>=0.20.36,<1.0.0`.
 - A versioned per-user SketchUp profile created by starting the selected SketchUp version once.
@@ -18,8 +18,8 @@ the command.
 
 ## Supported versions
 
-SketchUp 2021 and newer versioned profiles are supported. The installer selects the newest
-profile by default. `--dcc-path` selects an exact SketchUp executable or application bundle and
+The current compatibility matrix declares SketchUp 2021–2026. The installer selects the newest
+profile by default; verify reports versions outside the declared matrix as unsupported. `--dcc-path` selects an exact SketchUp executable or application bundle and
 requires a matching versioned profile; it never silently installs into another SketchUp version.
 
 ## Two runtimes: host-side Python and in-SketchUp Ruby

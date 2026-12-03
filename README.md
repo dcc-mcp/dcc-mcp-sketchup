@@ -103,7 +103,7 @@ mutation is only proven once the Ruby side has read the target back. See
 
 ## Requirements
 
-- SketchUp Desktop 2021 or newer on Windows or macOS.
+- SketchUp Desktop 2021–2026 on Windows or macOS, as declared in the current compatibility matrix. Versions outside that matrix are not accepted.
 - Python 3.9 or newer for the external sidecar.
 - `dcc-mcp-core>=0.20.36,<1.0.0` (installed automatically).
 
