@@ -18,8 +18,8 @@ the command.
 
 ## Supported versions
 
-SketchUp 2021 and newer versioned profiles are supported. The installer selects the newest
-profile by default. `--dcc-path` selects an exact SketchUp executable or application bundle and
+The current compatibility matrix declares SketchUp 2021–2026. The installer selects the newest
+profile by default; verify reports versions outside the declared matrix as unsupported. `--dcc-path` selects an exact SketchUp executable or application bundle and
 requires a matching versioned profile; it never silently installs into another SketchUp version.
 
 ## Two runtimes: host-side Python and in-SketchUp Ruby
