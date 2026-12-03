@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.3](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.3.2...v0.3.3) (2026-12-03)
+
+
+### Documentation
+
+* clarify supported SketchUp versions ([#21](https://github.com/dcc-mcp/dcc-mcp-sketchup/issues/21)) ([8436cb2](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/8436cb282cf696e56d99f5f24a5410605a931831))
+* refresh the generated DCC-MCP host matrix pointer ([1b9e1e2](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/1b9e1e23b60836a092479852486cbd28ac6770d9))
+* refresh the generated DCC-MCP host matrix pointer ([5268fc5](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/5268fc55fc9a0d9eea912a7308ed78b19f3f2355))
+* refresh the generated DCC-MCP host matrix pointer ([#20](https://github.com/dcc-mcp/dcc-mcp-sketchup/issues/20)) ([427d956](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/427d9566bf5f4de36cf6ae5578c0d0a387582eec))
+
 ## [0.3.2](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.3.1...v0.3.2) (2026-10-17)
 
 
