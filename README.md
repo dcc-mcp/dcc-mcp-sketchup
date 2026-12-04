@@ -105,7 +105,7 @@ mutation is only proven once the Ruby side has read the target back. See
 
 - SketchUp Desktop 2021–2026 on Windows or macOS, as declared in the current compatibility matrix. Versions outside that matrix are not accepted.
 - Python 3.9 or newer for the external sidecar.
-- `dcc-mcp-core>=0.20.36,<1.0.0` (installed automatically).
+- `dcc-mcp-core>=0.22.2,<1.0.0` (installed automatically). The core runtime keeps its Python 3.7+ compatibility floor; the adapter's external sidecar itself requires Python 3.9+.
 
 Importer and exporter availability varies by SketchUp edition, version, and
 installed extensions. The adapter reports the host error instead of claiming a
@@ -113,37 +113,43 @@ format is available when SketchUp rejects it.
 
 ## Install
 
-See the [Install and lifecycle runbook](install.md) for the agent-first JSON contract, supported
-host versions, verification, transactional upgrade, receipt-driven uninstall, and troubleshooting.
-
-Install the package into the Python environment used by DCC-MCP:
-
-```bash
-python -m pip install dcc-mcp-sketchup
-```
-
-Start SketchUp once so its versioned user profile exists, inspect the JSON plan,
-then install the Ruby extension:
+Install the [`dccmcp` CLI](https://github.com/dcc-mcp/dcc-mcp-cli), then let it resolve
+and install the matching adapter from the official release catalog. This is the
+standard path for agents and users alike:
 
 ```bash
-dcc-mcp-sketchup install --dcc-path "C:/Program Files/SketchUp/SketchUp 2026/SketchUp.exe" --json --dry-run
-dcc-mcp-sketchup install --dcc-path "C:/Program Files/SketchUp/SketchUp 2026/SketchUp.exe" --json --yes
+dccmcp install --dcc-type sketchup --json
+dccmcp install --dcc-type sketchup --execute --json
 ```
 
-Use `--python` when the sidecar belongs to another Python environment. The
-installer selects the versioned profile matching `--dcc-path`, writes a receipt,
-and verifies files, importability, bootstrap state, and the live host probe.
+The first command emits a SHA-256-verified plan; `--execute` applies it after
+consent. Start SketchUp once beforehand so its versioned user profile exists,
+and pass `--dcc-path <path-to-SketchUp>` when the host is installed in a
+non-standard location. Use `--python <path>` when the sidecar belongs to a
+specific Python environment.
 
 Open or restart SketchUp after installation. The extension binds an ephemeral
 loopback port, generates a random token, and launches the host-bound sidecar
-automatically. It terminates the sidecar when SketchUp exits.
+automatically. It terminates the sidecar when SketchUp exits. Confirm the live
+session with `dccmcp list` and `dccmcp doctor`.
 
-To update or remove only files owned by this package:
+The adapter also ships a lifecycle CLI for fine-grained, host-side control. It
+is a supplement for scripted workflows, not the recommended entry point:
 
 ```bash
-dcc-mcp-sketchup upgrade --dcc-path "C:/Program Files/SketchUp/SketchUp 2026/SketchUp.exe" --json --yes
-dcc-mcp-sketchup uninstall --dcc-path "C:/Program Files/SketchUp/SketchUp 2026/SketchUp.exe" --json --yes
+dcc-mcp-sketchup install --dcc-path <path-to-SketchUp> --json --dry-run
+dcc-mcp-sketchup install --dcc-path <path-to-SketchUp> --json --yes
+dcc-mcp-sketchup upgrade --dcc-path <path-to-SketchUp> --json --yes
+dcc-mcp-sketchup uninstall --dcc-path <path-to-SketchUp> --json --yes
 ```
+
+Manual `python -m pip install dcc-mcp-sketchup` remains available as a
+host-side fallback when the CLI cannot reach the catalog. The installer selects
+the versioned profile matching `--dcc-path`, writes a receipt, and verifies
+files, importability, bootstrap state, and the live host probe.
+
+See the [Install and lifecycle runbook](install.md) for the agent-first JSON contract, supported
+host versions, verification, transactional upgrade, receipt-driven uninstall, and troubleshooting.
 
 ## Skills and tools
 

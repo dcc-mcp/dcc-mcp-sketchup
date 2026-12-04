@@ -53,7 +53,7 @@ from .compat import (
 )
 from .write_contract import MUTATING_TOOLS, READ_ONLY_TOOLS
 
-MIN_CORE_VERSION = "0.20.36"
+MIN_CORE_VERSION = "0.22.2"
 
 # Machine-readable error codes for host support verdicts.
 ERROR_HOST_TOO_OLD = "sketchup_host_version_unsupported"

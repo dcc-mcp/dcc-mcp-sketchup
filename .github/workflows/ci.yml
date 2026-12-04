@@ -75,7 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CORE_INSTALL_SOP_VERSION: "0.20.36"
+      CORE_INSTALL_SOP_VERSION: "0.22.2"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -120,7 +120,7 @@ jobs:
           PY
           python -c "import importlib.resources as r, json; from dcc_mcp_sketchup.compat import MATRIX_PATH, load_matrix, supported_range_labels; raw = r.files('dcc_mcp_sketchup').joinpath('compat_matrix.json').read_text(encoding='utf-8'); assert json.loads(raw) == load_matrix(); assert MATRIX_PATH.is_file(); assert '2026' in supported_range_labels()"
           python -c "import importlib.metadata as m, subprocess; expected = m.version('dcc-mcp-sketchup'); actual = subprocess.check_output(['dcc-mcp-sketchup', '--version'], text=True).strip(); assert actual == expected, (actual, expected)"
-          python -c "import importlib.metadata as m; from packaging.requirements import Requirement; from packaging.version import Version; requirement = next(Requirement(item) for item in m.requires('dcc-mcp-sketchup') if Requirement(item).name == 'dcc-mcp-core'); assert Version('0.20.36') in requirement.specifier and Version('0.20.35') not in requirement.specifier"
+          python -c "import importlib.metadata as m; from packaging.requirements import Requirement; from packaging.version import Version; requirement = next(Requirement(item) for item in m.requires('dcc-mcp-sketchup') if Requirement(item).name == 'dcc-mcp-core'); assert Version('0.22.2') in requirement.specifier and Version('0.22.1') not in requirement.specifier"
           # Assert the Install SOP contract semantically, not by fingerprint.
           # A length/digest pin on a schema file owned by dcc-mcp-core breaks on
           # every core release -- and it broke here on a copy/paste that paired

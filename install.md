@@ -8,7 +8,8 @@ default and uses stable exit codes: `0` success, `10` preflight, `20` acquire, `
 
 - SketchUp Desktop 2021–2026 on Windows or macOS, as declared in the current compatibility matrix. Versions outside that matrix are not accepted.
 - Python 3.9 or newer containing `dcc-mcp-sketchup` and
-  `dcc-mcp-core>=0.20.36,<1.0.0`.
+  `dcc-mcp-core>=0.22.2,<1.0.0`. Core keeps its Python 3.7+ compatibility floor;
+  the adapter's external sidecar requires Python 3.9+.
 - A versioned per-user SketchUp profile created by starting the selected SketchUp version once.
 
 SketchUp Desktop is supported on Windows and macOS. Linux is not a supported SketchUp host
@@ -88,10 +89,12 @@ readiness check remains the gate.
 
 ## Agent quick path
 
-Use the pinned ecosystem installer, audit the adapter plan, then execute it non-interactively:
+Use the pinned ecosystem CLI (`dccmcp`, with `dcc-mcp-cli` as its compatibility
+alias), audit the adapter plan, then execute it non-interactively:
 
 ```bash
-dcc-mcp-cli install --dcc-type sketchup --execute
+dccmcp install --dcc-type sketchup --json
+dccmcp install --dcc-type sketchup --execute --json
 dcc-mcp-sketchup install --dcc-path /path/to/SketchUp --json --dry-run
 dcc-mcp-sketchup install --dcc-path /path/to/SketchUp --python /path/to/python --json --yes
 ```

@@ -27,7 +27,7 @@ Draft202012Validator.check_schema(INSTALL_SOP_SCHEMA)
 
 def test_core_install_contract_floor_is_projected_everywhere():
     floor = install.MIN_CORE_VERSION
-    assert floor == "0.20.36"
+    assert floor == "0.22.2"
 
     for path in (ROOT / "pyproject.toml", ROOT / "README.md", ROOT / "install.md"):
         assert f"dcc-mcp-core>={floor},<1.0.0" in path.read_text(encoding="utf-8")
@@ -66,8 +66,8 @@ def test_install_reports_use_the_published_core_schema_and_constants():
 
     # Deliberately NOT asserted: install.SCHEMA_VERSION == the schema artifact
     # revision (`INSTALL_SOP_SCHEMA_REVISION`, `INSTALL_SOP_SCHEMA_VERSION`
-    # before core 0.20.40). Since core 0.20.36 that revision is 2 while the
-    # schema body still requires the report field `schema_version` to be 1, so
+    # before core 0.20.40). On supported cores (>=0.22.2) that revision is 2
+    # while the schema body still requires the report field `schema_version` to be 1, so
     # asserting equality pins the adapter to a value the schema it is validated
     # against rejects. The invariant that matters is asserted above: the stamped
     # value is the one the schema accepts.
