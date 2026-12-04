@@ -41,10 +41,10 @@ from .compat import SUPPORTED, classify_host, unsupported_reason
 
 try:
     # Core 0.20.40 added this function, which answers the question this module
-    # asks: what does a report's `schema_version` have to carry? It stays
-    # optional because the declared core floor (0.20.36) is older than 0.20.40
-    # and a hard import would make the package unimportable on every core in
-    # the declared range below it.
+    # asks: what does a report's `schema_version` have to carry? The declared
+    # floor (0.22.2) is above 0.20.40, so the helper is always available on
+    # supported cores; the guarded import stays as a cheap fallback for an
+    # older core that might still be loaded during an in-place upgrade.
     from dcc_mcp_core.deployment import install_sop_report_schema_version
 except ImportError:  # Core older than 0.20.40
     install_sop_report_schema_version = None
@@ -60,7 +60,7 @@ FALLBACK_REPORT_SCHEMA_VERSION = 1
 EXTENSION_DIRECTORY = "dcc_mcp_sketchup"
 REGISTRATION_FILENAME = "dcc_mcp_sketchup.rb"
 MIN_SKETCHUP_VERSION = 2021
-MIN_CORE_VERSION = "0.20.36"
+MIN_CORE_VERSION = "0.22.2"
 RECEIPT_RELATIVE_PATH = Path(".dcc-mcp") / "receipts" / "sketchup.json"
 BOOTSTRAP_ERRORS_RELATIVE_PATH = Path(".dcc-mcp") / "logs" / "sketchup-bootstrap-errors.jsonl"
 EXIT_OK = INSTALL_EXIT_OK
@@ -85,9 +85,8 @@ def _install_sop_schema_version() -> int:
 
     Core 0.20.40 answers the question directly through
     ``install_sop_report_schema_version()``; prefer it so the adapter follows
-    core if a future revision ever moves the const. The local schema read is
-    the fallback for cores 0.20.36 through 0.20.39 in the declared range, and
-    the constant covers a core whose schema document cannot be read at all.
+    core if a future revision ever moves the const. The local schema read and
+    the constant cover a core whose helper or schema document cannot be read.
     """
     if install_sop_report_schema_version is not None:
         try:

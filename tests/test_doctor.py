@@ -104,7 +104,7 @@ def test_report_shape_is_machine_readable():
 
 
 def test_core_floor_is_the_same_constant_the_installer_enforces():
-    assert doctor.MIN_CORE_VERSION == install_lifecycle.MIN_CORE_VERSION == "0.20.36"
+    assert doctor.MIN_CORE_VERSION == install_lifecycle.MIN_CORE_VERSION == "0.22.2"
 
 
 def test_no_host_at_all_is_reported_not_assumed():
@@ -224,7 +224,7 @@ def test_invalid_bridge_port_fails_at_configuration():
 
 
 def test_core_below_the_floor_fails_before_host_discovery(monkeypatch):
-    monkeypatch.setattr(doctor, "running_core_version", "0.20.35", raising=False)
+    monkeypatch.setattr(doctor, "running_core_version", "0.22.1", raising=False)
     _live()
 
     report = doctor.doctor_report("doctor")
@@ -232,7 +232,7 @@ def test_core_below_the_floor_fails_before_host_discovery(monkeypatch):
     assert report["_exit_code"] == doctor.EXIT_PREFLIGHT
     assert report["verify"]["failure_stage"] == "core"
     assert report["checks"]["core"]["success"] is False
-    assert "0.20.36" in report["verify"]["failure_reason"]
+    assert "0.22.2" in report["verify"]["failure_reason"]
 
 
 def test_doctor_verb_is_echoed_into_the_report():
