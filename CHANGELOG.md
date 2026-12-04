@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.3.3...v0.3.4) (2026-12-04)
+
+
+### Documentation
+
+* make CLI the primary install path and raise core floor ([#22](https://github.com/dcc-mcp/dcc-mcp-sketchup/issues/22)) ([b8bbf70](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/b8bbf70ce6a13883468c8a27ed6becb5ba601d75))
+
 ## [0.3.3](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.3.2...v0.3.3) (2026-12-03)
 
 
