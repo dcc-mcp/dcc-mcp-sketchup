@@ -173,7 +173,9 @@ It never closes SketchUp or the user's model.
   command. No existing extension was deleted before this result.
 - **Ruby bootstrap failure:** inspect
   `.dcc-mcp/logs/sketchup-bootstrap-errors.jsonl` under the Plugins directory. The startup hook
-  records timestamp, stage, error class, and message; a logging failure is also surfaced in the
-  SketchUp warning instead of being swallowed.
+  records timestamp, stage, error class, and message without opening a dialog
+  that blocks document startup. Use `dcc-mcp-sketchup verify` to read the recorded
+  failure, or check the SketchUp Ruby Console for the warning, including any
+  failure to write the log.
 - **Manual profile override:** during migration, `--plugins-dir` selects an exact versioned Plugins
   directory. Prefer the uniform `--dcc-path` flag for new automation.
