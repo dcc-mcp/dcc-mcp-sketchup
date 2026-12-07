@@ -13,20 +13,26 @@ module DccMcp
       MAX_TAKEOFF_GROUPS = 200
       MAX_TAKEOFF_CONTRIBUTORS = 20
       MAX_TAKEOFF_DEPTH = 64
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v1'
+      MAX_TAKEOFF_SHELL_FACES = 500
+      MAX_TAKEOFF_OPENINGS = 200
+      MAX_TAKEOFF_LOOP_VERTICES = 256
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v2'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
       TAKEOFF_UNIT_SYMBOLS = {
         'inches' => 'in', 'feet' => 'ft', 'millimeters' => 'mm',
         'centimeters' => 'cm', 'meters' => 'm'
       }.freeze
       TAKEOFF_CALCULATION = {
-        'face_area' => 'sum of face.area (square inches) converted to area_unit',
+        'face_area' => 'effective face area (outer loop minus openings at or above min_opening_area) in square inches, scaled by the accumulated instance transform and converted to area_unit',
         'face_count' => 'count of drawable faces in scope',
-        'edge_length' => 'sum of edge.length (inches) converted to length_unit',
-        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) converted to volume_unit; open shells contribute zero',
+        'edge_length' => 'sum of edge.length (inches) multiplied by the instance length scale and converted to length_unit',
+        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches), with qualifying openings removed, scaled by the instance volume scale and converted to volume_unit; open shells contribute zero',
         'component_instances' => 'count of component instance leaves in scope',
-        'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, and unassigned when neither is set',
-        'scope' => 'selection_ids limits traversal to the given entities, otherwise the whole model root is traversed'
+        'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, unassigned when neither is set, and mixed when a row has both direct and inherited contributions; tag_sources and material_sources list every source seen',
+        'instance_transform' => 'measurements use the accumulated parent-to-entity transform; length scale is the geometric mean of the axis lengths, area scale the mean of the pairwise axis cross products, and volume scale the absolute determinant, so mirrored instances count positively',
+        'openings' => 'inner loops whose area is at or above min_opening_area (in area_unit squared) are deducted from face area and closed-shell volume; smaller openings are ignored',
+        'traversal' => 'traversal stops at entity, depth, shell and row limits; stop_reasons lists every limit actually hit, and a deadline expiry raises instead of returning partial results',
+        'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path; otherwise the whole model root is traversed'
       }.freeze
       ADAPTER_VERSION = '0.3.4' # x-release-please-version
       OPTION_KEY_PATTERN = /\A[a-z][a-z0-9_]{0,63}\z/.freeze
@@ -82,9 +88,10 @@ module DccMcp
 
         values = params.dup
         deadline = values.delete('_dcc_mcp_deadline_unix_ms')
-        if deadline && integer(deadline, 'deadline') < (Time.now.to_f * 1000).to_i
+        if deadline && integer(deadline, 'deadline') <= (Time.now.to_f * 1000).to_i
           raise 'SketchUp request expired before main-thread execution'
         end
+        @takeoff_deadline = deadline
         command.call(values)
       end
 
@@ -171,68 +178,91 @@ module DccMcp
       # result together with the formulas, so a caller can trace a row back to
       # the exact rule that produced it.
       def quantity_takeoff(params)
-        require_keys(params, %w[selection_ids group_by unit min_area filters])
+        require_keys(
+          params, %w[selection_ids group_by unit min_area min_opening_area filters]
+        )
         selection = takeoff_scope(params)
         group_by = takeoff_group_by(params)
         unit = unit_name(params.fetch('unit', 'meters'))
         min_area = params.key?('min_area') ? number(params['min_area'], 'min_area', 0.0) : 0.0
+        min_opening_area = if params.key?('min_opening_area')
+                             number(params['min_opening_area'], 'min_opening_area', 0.0)
+                           else
+                             0.0
+                           end
         filters = takeoff_filters(params['filters'])
+        deadline = @takeoff_deadline
 
         rows_by_key = {}
         visited = 0
-        truncated = false
+        stop_reasons = []
         roots = selection || model.entities.to_a
         # An explicit stack keeps deep hierarchies off the Ruby call stack.
-        # Each frame carries the tag/material inherited from its parent.
-        stack = roots.map { |item| [item, nil, nil, 0] }.reverse
+        # Each frame carries the inherited tag/material and the accumulated
+        # parent-to-entity transform. For a selected leaf the inherited values
+        # come from its container path, resolved once before traversal.
+        stack = roots.map do |item|
+          inherited = takeoff_inherited(takeoff_path(item))
+          [item, inherited['tag'], inherited['material'], takeoff_identity, 0]
+        end.reverse
         until stack.empty?
-          item, tag, material, depth = stack.pop
+          item, tag, material, transform, depth = stack.pop
+          takeoff_check_deadline!(deadline)
           next unless item.respond_to?(:valid?) && item.valid?
           if visited >= MAX_TAKEOFF_IDS
-            truncated = true
+            stop_reasons << 'max_entities' unless stop_reasons.include?('max_entities')
             break
           end
           visited += 1
 
           own_tag = takeoff_tag(item)
           own_material = takeoff_material(item)
-          tag_source = if own_tag
+          # The default layer means "not explicitly tagged": a container tag
+          # wins over it, and it is only reported when no container has one.
+          default_tag = takeoff_default_tag(model)
+          explicit_tag = own_tag && own_tag != default_tag ? own_tag : nil
+          tag_source = if explicit_tag
                          'direct'
                        elsif tag
                          'inherited'
                        else
                          'unassigned'
                        end
-          material_source = if own_material
-                              'direct'
-                            elsif material
-                              'inherited'
-                            else
-                              'unassigned'
-                            end
-          tag = own_tag || tag
+          tag = explicit_tag || tag || default_tag
+          material_source = own_material ? 'direct' : (material ? 'inherited' : 'unassigned')
           material = own_material || material
           if !filters || takeoff_matches_filter?(tag, material, filters)
             takeoff_contribute(
               rows_by_key, item, tag, material, tag_source, material_source,
-              group_by, unit, min_area
+              group_by, unit, min_area, min_opening_area, transform, stop_reasons
             )
           end
 
-          next unless depth < MAX_TAKEOFF_DEPTH
+          if depth >= MAX_TAKEOFF_DEPTH
+            unless stop_reasons.include?('max_depth')
+              stop_reasons << 'max_depth' unless takeoff_children(item).nil?
+            end
+            next
+          end
           children = takeoff_children(item)
           next if children.nil?
           children = children.to_a
           if visited + children.length > MAX_TAKEOFF_IDS
-            truncated = true
+            stop_reasons << 'max_entities' unless stop_reasons.include?('max_entities')
             children = children.first([MAX_TAKEOFF_IDS - visited, 0].max)
           end
-          children.reverse_each { |child| stack << [child, tag, material, depth + 1] }
+          child_transform = item.is_a?(Sketchup::ComponentInstance) ? takeoff_compose(transform, item) : transform
+          children.reverse_each do |child|
+            stack << [child, tag, material, child_transform, depth + 1]
+          end
         end
 
         rows = rows_by_key.values.sort_by { |row| [row['tag'].to_s, row['material'].to_s] }
-        row_truncated = rows.length > MAX_TAKEOFF_GROUPS
-        rows = rows.first(MAX_TAKEOFF_GROUPS)
+        if rows.length > MAX_TAKEOFF_GROUPS
+          rows = rows.first(MAX_TAKEOFF_GROUPS)
+          stop_reasons << 'max_rows' unless stop_reasons.include?('max_rows')
+        end
+        takeoff_finish_sources(rows)
         symbol = TAKEOFF_UNIT_SYMBOLS.fetch(unit)
         {
           'rule_version' => TAKEOFF_RULE_VERSION,
@@ -246,14 +276,74 @@ module DccMcp
           'rows' => rows,
           'row_count' => rows.length,
           'entity_count' => visited,
-          'truncated' => truncated || row_truncated,
+          'truncated' => !stop_reasons.empty?,
+          'stop_reasons' => stop_reasons,
+          'min_opening_area' => min_opening_area,
+          'opening_unit' => "#{symbol}2",
           'calculation' => TAKEOFF_CALCULATION,
           'limits' => {
             'max_entities' => MAX_TAKEOFF_IDS,
             'max_rows' => MAX_TAKEOFF_GROUPS,
-            'max_contributors' => MAX_TAKEOFF_CONTRIBUTORS
+            'max_contributors' => MAX_TAKEOFF_CONTRIBUTORS,
+            'max_depth' => MAX_TAKEOFF_DEPTH,
+            'max_shell_faces' => MAX_TAKEOFF_SHELL_FACES,
+            'max_openings' => MAX_TAKEOFF_OPENINGS,
+            'max_loop_vertices' => MAX_TAKEOFF_LOOP_VERTICES
           }
         }
+      end
+
+      # Deadline set by execute() just before this command runs. Traversal and
+      # shell work must check it mid-loop so a large model fails loudly rather
+      # than timing out at the bridge with a partial answer.
+      def takeoff_check_deadline!(deadline)
+        return unless deadline && (Time.now.to_f * 1000).to_i >= deadline
+
+        raise 'SketchUp quantity takeoff exceeded its deadline'
+      end
+
+      # Nearest meaningful tag/material from a container chain, ordered from
+      # the entity's immediate parent outwards. A chain entry is a container
+      # whose direct tag/material is inherited by the selected leaf.
+      def takeoff_inherited(chain)
+        tag = chain.map { |item| takeoff_tag(item) }.compact.first
+        material = chain.map { |item| takeoff_material(item) }.compact.first
+        { 'tag' => tag, 'material' => material }
+      end
+
+      # Container path for a selected entity. SketchUp exposes Entity#parent on
+      # definitions/containers; when the host does not expose it the path is
+      # empty and the leaf counts as unassigned, which is the safe fallback.
+      def takeoff_path(entity)
+        path = []
+        seen = {}
+        current = entity
+        while current.respond_to?(:parent) && (parent = current.parent) && !seen[parent.object_id]
+          break if path.length >= MAX_TAKEOFF_DEPTH
+
+          seen[parent.object_id] = true
+          path << parent
+          current = parent
+        end
+        path
+      end
+
+      # SketchUp places unmarked geometry on the default layer, so that name is
+      # the fallback group for a leaf with no explicit or inherited tag.
+      def takeoff_default_tag(current_model)
+        default = current_model.layers[0] if current_model.respond_to?(:layers)
+        name = default.respond_to?(:name) ? default.name.to_s : ''
+        name.empty? ? nil : name
+      end
+
+      def takeoff_finish_sources(rows)
+        rows.each do |row|
+          { 'tag_source' => 'tag_sources', 'material_source' => 'material_sources' }.each do |field, plural|
+            values = row.delete(plural) || []
+            row[field] = values.length > 1 ? 'mixed' : (values.first || 'unassigned')
+            row[plural] = values.uniq
+          end
+        end
       end
 
       def takeoff_scope(params)
@@ -330,18 +420,29 @@ module DccMcp
         name.empty? ? nil : name
       end
 
-      # Faces and edges are measured directly. A group/component container is
+      # Faces and edges are measured directly, including the accumulated scale
+      # of any component instances above them. A group/component container is
       # measured through its closed shell (signed-tetrahedron volume); its inner
       # faces and edges are still visited by the traversal for area/length so
       # every drawable is counted exactly once. A component instance adds one
-      # to the instance count and its definition geometry is traversed under
-      # the instance's inherited tag/material.
-      def takeoff_contribute(rows_by_key, entity, tag, material, tag_source, material_source, group_by, unit, min_area)
+      # to the instance count; its definition geometry is traversed under the
+      # instance's inherited tag/material and its transform.
+      def takeoff_contribute(rows_by_key, entity, tag, material, tag_source, material_source,
+                             group_by, unit, min_area, min_opening_area, transform, stop_reasons)
         # UNIT_FACTORS converts input units -> inches; takeoff reports the
         # reverse direction, so divide native inches by the factor.
         factor = 1.0 / UNIT_FACTORS.fetch(unit)
+        length_scale = transform['length']
         if entity.is_a?(Sketchup::Face)
-          area = entity.area.to_f * factor * factor
+          loops = takeoff_face_loops(entity)
+          area_native = if loops[:outer].empty?
+                          entity.area.to_f
+                        else
+                          takeoff_effective_area(
+                            loops[:outer], loops[:inner], transform, factor, min_opening_area, stop_reasons
+                          )
+                        end
+          area = area_native * factor * factor * transform['area']
           return if area < min_area
           takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
             row['face_area'] += area
@@ -349,23 +450,34 @@ module DccMcp
           end
         elsif entity.is_a?(Sketchup::Edge)
           takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
-            row['edge_length'] += entity.length.to_f * factor
+            row['edge_length'] += entity.length.to_f * factor * length_scale
           end
         elsif entity.is_a?(Sketchup::ComponentInstance)
           takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
             row['component_instances'] += 1
           end
         end
-        return if drawable?(entity)
-
-        shell = takeoff_shell(entity)
+        # A component instance's definition owns its shell. Its faces/edges
+        # are also traversed as children for area/length; here we measure the
+        # closed shell once and apply the instance transform's volume scale.
+        shell = if entity.is_a?(Sketchup::ComponentInstance)
+                  entity.respond_to?(:definition) ? entity.definition&.entities : nil
+                elsif drawable?(entity)
+                  nil
+                else
+                  takeoff_shell(entity)
+                end
         return unless shell
 
         faces = shell.to_a
-        volume = takeoff_shell_volume(faces, factor)
+        if faces.length > MAX_TAKEOFF_SHELL_FACES
+          stop_reasons << 'max_shell_faces' unless stop_reasons.include?('max_shell_faces')
+          faces = faces.first(MAX_TAKEOFF_SHELL_FACES)
+        end
+        volume = takeoff_shell_volume(faces, factor, min_opening_area, transform, stop_reasons)
         return unless volume && volume > 0.0
         takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
-          row['solid_volume'] += volume
+          row['solid_volume'] += volume * transform['volume']
         end
       end
 
@@ -399,8 +511,10 @@ module DccMcp
           row = {
             'tag' => group_by.include?('tag') ? tag : nil,
             'material' => group_by.include?('material') ? material : nil,
-            'tag_source' => group_by.include?('tag') ? tag_source : nil,
-            'material_source' => group_by.include?('material') ? material_source : nil,
+            'tag_source' => nil,
+            'material_source' => nil,
+            'tag_sources' => [],
+            'material_sources' => [],
             'face_area' => 0.0,
             'face_count' => 0,
             'edge_length' => 0.0,
@@ -410,6 +524,12 @@ module DccMcp
             'contributors' => []
           }
           rows_by_key[key] = row
+        end
+        if group_by.include?('tag') && !row['tag_sources'].include?(tag_source)
+          row['tag_sources'] << tag_source
+        end
+        if group_by.include?('material') && !row['material_sources'].include?(material_source)
+          row['material_sources'] << material_source
         end
         row['entity_count'] += 1
         if row['contributors'].length < MAX_TAKEOFF_CONTRIBUTORS
@@ -421,21 +541,119 @@ module DccMcp
         yield row
       end
 
-      # Volume of a closed shell by the divergence theorem: sum the signed
-      # tetrahedra spanned by each triangulated face and the world origin.
-      # A shell is closed when every undirected edge is shared by exactly two
-      # faces. An open shell reports no volume rather than a guess.
-      def takeoff_shell_volume(faces, factor)
+      # Scale factors implied by an accumulated instance transform. Instanced
+      # geometry may be rotated or mirrored; length uses the geometric mean of
+      # the three axis magnitudes, area the mean of pairwise cross products,
+      # and volume the absolute determinant, so mirroring never subtracts.
+      def takeoff_identity
+        { 'length' => 1.0, 'area' => 1.0, 'volume' => 1.0, 'axes' => nil }
+      end
+
+      def takeoff_compose(parent, instance)
+        local = takeoff_instance_axes(instance)
+        return parent unless local
+
+        axes = parent['axes'] ? local.map { |axis| takeoff_apply_axes(parent['axes'], axis) } : local
+        takeoff_scale_from_axes(axes)
+      end
+
+      def takeoff_instance_axes(instance)
+        transformation = instance.respond_to?(:transformation) ? instance.transformation : nil
+        return nil unless transformation
+
+        xaxis = transformation.respond_to?(:xaxis) ? transformation.xaxis : nil
+        yaxis = transformation.respond_to?(:yaxis) ? transformation.yaxis : nil
+        zaxis = transformation.respond_to?(:zaxis) ? transformation.zaxis : nil
+        return nil unless xaxis && yaxis && zaxis
+
+        [xaxis, yaxis, zaxis].map { |axis| [axis.x.to_f, axis.y.to_f, axis.z.to_f] }
+      rescue StandardError
+        nil
+      end
+
+      def takeoff_apply_axes(axes, vector)
+        axes.each_with_index.reduce([0.0, 0.0, 0.0]) do |result, (axis, index)|
+          result.each_index.map { |i| result[i] + axis[i] * vector[index] }
+        end
+      end
+
+      def takeoff_scale_from_axes(axes)
+        xaxis, yaxis, zaxis = axes
+        magnitude = lambda do |vector|
+          Math.sqrt(vector.inject(0.0) { |sum, component| sum + (component * component) })
+        end
+        cross = lambda do |left, right|
+          Math.sqrt(
+            ((left[1] * right[2]) - (left[2] * right[1]))**2 +
+            ((left[2] * right[0]) - (left[0] * right[2]))**2 +
+            ((left[0] * right[1]) - (left[1] * right[0]))**2
+          )
+        end
+        determinant = (
+          (xaxis[0] * ((yaxis[1] * zaxis[2]) - (yaxis[2] * zaxis[1]))) -
+          (xaxis[1] * ((yaxis[0] * zaxis[2]) - (yaxis[2] * zaxis[0]))) +
+          (xaxis[2] * ((yaxis[0] * zaxis[1]) - (yaxis[1] * zaxis[0])))
+        )
+        length = (magnitude.call(xaxis) * magnitude.call(yaxis) * magnitude.call(zaxis))**(1.0 / 3.0)
+        area = (cross.call(xaxis, yaxis) + cross.call(yaxis, zaxis) + cross.call(zaxis, xaxis)) / 3.0
+        { 'length' => length, 'area' => area, 'volume' => determinant.abs, 'axes' => axes }
+      end
+
+      # Outer area minus qualifying openings, both in native square inches.
+      def takeoff_effective_area(outer_points, loops, transform, factor, min_opening_area, stop_reasons)
+        openings = takeoff_openings(loops, transform, factor, min_opening_area, stop_reasons)
+        takeoff_polygon_area(outer_points) - openings.sum { |opening| opening[:area] }
+      end
+
+      def takeoff_openings(loops, transform, factor, min_opening_area, stop_reasons)
+        return [] if loops.nil? || loops.empty?
+
+        if loops.length > MAX_TAKEOFF_OPENINGS
+          stop_reasons << 'max_openings' unless stop_reasons.include?('max_openings')
+          loops = loops.first(MAX_TAKEOFF_OPENINGS)
+        end
+        loops.map do |points|
+          next if points.length < 3
+
+          native_area = takeoff_polygon_area(points)
+          next if native_area * factor * factor * transform['area'] < min_opening_area
+
+          { points: points, area: native_area }
+        end.compact
+      end
+
+      def takeoff_polygon_area(points)
+        return 0.0 if points.length < 3
+
+        sum = 0.0
+        points.each_with_index do |point, index|
+          other = points[(index + 1) % points.length]
+          sum += (point.x.to_f * other.y.to_f) - (other.x.to_f * point.y.to_f)
+        end
+        (sum / 2.0).abs
+      end
+
+      # Volume of a closed shell by the divergence theorem, minus qualifying
+      # openings. A shell is closed when every undirected edge is shared by
+      # exactly two faces. An open shell reports no volume rather than a guess.
+      def takeoff_shell_volume(faces, factor, min_opening_area, transform, stop_reasons)
         faces = faces.select { |face| face.is_a?(Sketchup::Face) }
         return nil if faces.empty?
         return nil unless takeoff_closed_shell?(faces)
 
         volume = 0.0
         faces.each do |face|
-          points = takeoff_face_points(face)
+          loops = takeoff_face_loops(face)
+          points = loops[:outer]
           next if points.length < 3
           (1...(points.length - 1)).each do |index|
             volume += takeoff_tetrahedron(points[0], points[index], points[index + 1])
+          end
+          takeoff_openings(loops[:inner], transform, factor, min_opening_area, stop_reasons).each do |opening|
+            inner = opening[:points]
+            (1...(inner.length - 1)).each do |index|
+              volume -= takeoff_tetrahedron(inner[0], inner[index], inner[index + 1])
+            end
           end
         end
         volume.abs * factor * factor * factor
@@ -444,7 +662,7 @@ module DccMcp
       def takeoff_closed_shell?(faces)
         counts = Hash.new(0)
         faces.each do |face|
-          points = takeoff_face_points(face)
+          points = takeoff_face_loops(face)[:outer]
           next if points.length < 3
           points.each_with_index do |point, index|
             other = points[(index + 1) % points.length]
@@ -454,15 +672,26 @@ module DccMcp
         !counts.empty? && counts.values.all? { |count| count == 2 }
       end
 
-      def takeoff_face_points(face)
-        return [] unless face.respond_to?(:outer_loop)
+      # SketchUp's Face#loops lists the outer loop first and inner loops after;
+      # the fake exposes only outer_loop, which maps to a face with no holes.
+      def takeoff_face_loops(face)
+        loops = if face.respond_to?(:loops)
+                  face.loops
+                elsif face.respond_to?(:outer_loop) && face.outer_loop
+                  [face.outer_loop]
+                else
+                  []
+                end
+        normalized = loops.map { |loop| takeoff_loop_points(loop) }.select { |points| points.length >= 3 }
+        { outer: normalized.first || [], inner: normalized.drop(1) }
+      end
 
-        loop = face.outer_loop
-        return [] unless loop
+      def takeoff_loop_points(loop)
         vertices = loop.respond_to?(:vertices) ? loop.vertices : []
         vertices.map do |vertex|
           vertex.respond_to?(:position) ? vertex.position : vertex
         end.select { |point| point.respond_to?(:x) && point.respond_to?(:y) && point.respond_to?(:z) }
+          .first(MAX_TAKEOFF_LOOP_VERTICES)
       end
 
       def takeoff_point_key(point)

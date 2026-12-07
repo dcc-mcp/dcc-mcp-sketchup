@@ -30,6 +30,14 @@ tools:
           minimum: 0
           default: 0
           description: Skip faces whose converted area is below this threshold.
+        min_opening_area:
+          type: number
+          minimum: 0
+          default: 0
+          description: >-
+            Deduct inner loops (openings) whose converted area is at or above
+            this threshold, in the same area unit (area_unit). Smaller openings
+            are ignored; the rule is echoed in min_opening_area and opening_unit.
         filters:
           type: object
           description: Narrow contributions by inherited tag and/or material names.
@@ -54,7 +62,7 @@ tools:
     timeout_hint_secs: 30
     annotations: {read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false, deferred_hint: false}
     call_examples:
-      - arguments: {group_by: "tag+material", unit: meters, min_area: 0.01}
-        note: Whole-model bill of quantities grouped by tag and material
+      - arguments: {group_by: "tag+material", unit: meters, min_area: 0.01, min_opening_area: 0.5}
+        note: Whole-model bill of quantities grouped by tag and material, deducting large openings
       - arguments: {selection_ids: [101, 102], group_by: material, filters: {tag: ["Walls"]}}
         note: Material quantities for a selected set of wall elements

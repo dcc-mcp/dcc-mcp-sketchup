@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v1', result['rule_version']
+    assert_equal 'quantity-takeoff-v2', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -694,5 +694,133 @@ class CommandsTest < Minitest::Test
 
     row = result['rows'].fetch(0)
     assert_in_delta 1.0, row['solid_volume'], 0.000_001
+  end
+
+  # Regression: an unmarked face (default layer) inside a tagged group must be
+  # found by filters.tag: [group_tag], and a row with both direct and inherited
+  # contributions records both sources.
+  def test_quantity_takeoff_default_tag_face_inherits_parent_tag
+    walls = tag('Walls')
+    group = model.entities.add_group
+    group.layer = walls
+    group.entities.add_drawable_face(square_points)
+    model.entities.add_drawable_face(square_points, layer: walls)
+
+    filtered = @commands.execute(
+      'model.quantity_takeoff', 'filters' => { 'tag' => ['Walls'] }
+    )
+    assert_equal 1, filtered['row_count']
+    assert_equal 2, filtered['rows'][0]['face_count']
+    assert_equal %w[direct inherited], filtered['rows'][0]['tag_sources'].sort
+    assert_equal 'mixed', filtered['rows'][0]['tag_source']
+  end
+
+  # Regression: component-instance transforms accumulate into geometry.
+  # A 2x instance scales a 1-square-inch face to 4 in2 and a 1-inch edge to 2 in.
+  def test_quantity_takeoff_applies_instance_transform_to_area_and_length
+    definition = FakeGroup.new
+    definition.entities.add_drawable_face(square_points)
+    definition.entities.add_drawable_edge(1.0)
+    instance = model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(2.0, 2.0, 2.0)
+    )
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    row = result['rows'].fetch(0)
+    assert_equal 1, row['component_instances']
+    assert_in_delta 4.0, row['face_area'], 1e-9
+    assert_in_delta 2.0, row['edge_length'], 1e-9
+    assert_equal instance.persistent_id, row['contributors'][0]['persistent_id']
+  end
+
+  # Regression: a closed component instance contributes its solid volume, and
+  # repeated/mirrored instances count positively.
+  def test_quantity_takeoff_measures_closed_component_instance_volume
+    definition = FakeGroup.new
+    side = 1.0
+    points = [
+      [0, 0, 0], [side, 0, 0], [side, side, 0], [0, side, 0],
+      [0, 0, side], [side, 0, side], [side, side, side], [0, side, side]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    cube_faces = [
+      [0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+      [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]
+    ]
+    cube_faces.each { |indices| definition.entities.add_drawable_face(indices.map { |i| points[i] }) }
+    model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(-1.0, 1.0, 1.0)
+    )
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    row = result['rows'].fetch(0)
+    assert_in_delta 1.0, row['solid_volume'], 1e-9
+    assert_equal 1, row['component_instances']
+  end
+
+  # Regression: openings at or above min_opening_area are deducted from face
+  # area; smaller holes are ignored, and the rule is echoed on the result.
+  def test_quantity_takeoff_deducts_openings_above_threshold
+    outer = square_points(4.0)
+    small = square_points(0.5).map { |p| Geom::Point3d.new(p.x + 1.0, p.y + 1.0, 0) }
+    large = square_points(2.0).map { |p| Geom::Point3d.new(p.x + 1.0, p.y + 1.0, 0) }
+    model.entities.add_drawable_face(outer, inner_loops: [small, large])
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'min_opening_area' => 1.0
+    )
+    row = result['rows'].fetch(0)
+    # 4^2 - 2^2 = 12 square inches; the 0.25 square inch hole is ignored.
+    assert_in_delta 12.0, row['face_area'], 1e-9
+    assert_equal 1.0, result['min_opening_area']
+    assert_equal 'in2', result['opening_unit']
+  end
+
+  # Regression: hitting the traversal depth cap reports a stop reason instead
+  # of silently dropping the deep geometry.
+  def test_quantity_takeoff_reports_depth_limit
+    current = model.entities
+    66.times do
+      group = current.add_group
+      current = group.entities
+    end
+    current.add_drawable_edge(1.0)
+
+    result = @commands.execute('model.quantity_takeoff', {})
+    assert_includes result['stop_reasons'], 'max_depth'
+    assert_equal true, result['truncated']
+  end
+
+  # Regression: a selected leaf keeps its container tag/material through the
+  # parent path, so a selection-scoped takeoff still groups it correctly.
+  def test_quantity_takeoff_selected_leaf_keeps_inherited_context
+    structure = tag('Structure')
+    brick = material('Brick')
+    group = model.entities.add_group
+    group.layer = structure
+    group.material = brick
+    face = group.entities.add_drawable_face(square_points)
+    model.register(face)
+
+    result = @commands.execute(
+      'model.quantity_takeoff',
+      'selection_ids' => [face.persistent_id], 'group_by' => 'tag+material'
+    )
+    row = result['rows'].fetch(0)
+    assert_equal 'Structure', row['tag']
+    assert_equal 'Brick', row['material']
+    assert_equal 'inherited', row['tag_source']
+    assert_equal 'inherited', row['material_source']
+  end
+
+  # Regression: a deadline expiring mid-traversal fails loudly rather than
+  # returning a partial takeoff.
+  def test_quantity_takeoff_deadline_fails_instead_of_partial_result
+    500.times { model.entities.add_drawable_edge(1.0) }
+    imminent = (Time.now.to_f * 1000).to_i + 2
+    assert_raises(RuntimeError) do
+      @commands.execute(
+        'model.quantity_takeoff', '_dcc_mcp_deadline_unix_ms' => imminent
+      )
+    end
   end
 end

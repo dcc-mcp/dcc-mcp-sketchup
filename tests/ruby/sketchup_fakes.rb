@@ -75,12 +75,14 @@ module Sketchup
   end
 
   # Component instance leaves: geometry lives in the definition, not on the
-  # instance itself, which the takeoff traversal follows.
+  # instance itself, which the takeoff traversal follows. A transformation
+  # models the accumulated instance scale applied to its definition geometry.
   class ComponentInstance
-    attr_accessor :layer, :material, :definition
+    attr_accessor :layer, :material, :definition, :transformation, :parent
 
-    def initialize(definition = nil)
+    def initialize(definition = nil, transformation: nil)
       @definition = definition
+      @transformation = transformation
       @layer = FakeLayer.new
       @material = nil
     end
@@ -140,14 +142,19 @@ module Sketchup
   end
 
   class Face
-    attr_accessor :layer, :material
+    attr_accessor :layer, :material, :parent
 
-    def initialize(points)
+    def initialize(points, inner_loops: [])
       @outer_loop = Loop.new(points)
+      @loops = [@outer_loop] + inner_loops.map { |pts| Loop.new(pts) }
     end
 
     def outer_loop
       @outer_loop
+    end
+
+    def loops
+      @loops
     end
 
     def area
@@ -175,10 +182,11 @@ module Sketchup
   end
 
   class Edge
-    attr_accessor :layer, :material
+    attr_accessor :layer, :material, :parent
 
     def initialize(length)
       @length = length
+      @layer = FakeLayer.new
     end
 
     def length
@@ -207,6 +215,18 @@ module Geom
       @x = x
       @y = y
       @z = z
+    end
+  end
+
+  # A scale transform exposing the three basis vectors the takeoff reads to
+  # derive area/length/volume scale factors. Mirroring is a negative axis.
+  class ScaleTransform
+    attr_reader :xaxis, :yaxis, :zaxis
+
+    def initialize(sx, sy, sz)
+      @xaxis = Struct.new(:x, :y, :z).new(sx, 0.0, 0.0)
+      @yaxis = Struct.new(:x, :y, :z).new(0.0, sy, 0.0)
+      @zaxis = Struct.new(:x, :y, :z).new(0.0, 0.0, sz)
     end
   end
 
@@ -357,20 +377,37 @@ class FakeGroupEntities
 
   # Contract helpers: place real drawable entities into this context with an
   # explicit tag/material so the takeoff grouping can be asserted.
-  def add_drawable_face(points, layer: nil, material: nil)
-    face = Sketchup::Face.new(points)
-    face.layer = layer
+  def add_drawable_face(points, layer: nil, material: nil, inner_loops: [])
+    face = Sketchup::Face.new(points, inner_loops: inner_loops)
+    face.layer = layer || FakeLayer.new
     face.material = material
+    face.parent = @group if @group
     @values << face
     face
   end
 
   def add_drawable_edge(length, layer: nil, material: nil)
     edge = Sketchup::Edge.new(length)
-    edge.layer = layer
+    edge.layer = layer || FakeLayer.new
     edge.material = material
+    edge.parent = @group if @group
     @values << edge
     edge
+  end
+
+  def add_component_instance(definition, transformation: nil)
+    instance = Sketchup::ComponentInstance.new(definition, transformation: transformation)
+    @values << instance
+    instance
+  end
+
+  # Nested groups for depth-limit fixtures: the new group's entities parent
+  # points back at the group so inherited tags resolve along the chain.
+  def add_group
+    group = FakeGroup.new
+    group.parent = @group if @group
+    @values << group
+    group
   end
 end
 
@@ -381,7 +418,7 @@ class FakeLayer
 end
 
 class FakeGroup
-  attr_accessor :name, :material, :back_material, :layer
+  attr_accessor :name, :material, :back_material, :layer, :parent
   attr_reader :entities
 
   def initialize(members = [])
@@ -527,9 +564,9 @@ class FakeEntities < FakeCollection
     list
   end
 
-  def add_drawable_face(points, layer: nil, material: nil)
-    face = Sketchup::Face.new(points)
-    face.layer = layer
+  def add_drawable_face(points, layer: nil, material: nil, inner_loops: [])
+    face = Sketchup::Face.new(points, inner_loops: inner_loops)
+    face.layer = layer || FakeLayer.new
     face.material = material
     @values << face
     face
@@ -537,10 +574,16 @@ class FakeEntities < FakeCollection
 
   def add_drawable_edge(length, layer: nil, material: nil)
     edge = Sketchup::Edge.new(length)
-    edge.layer = layer
+    edge.layer = layer || FakeLayer.new
     edge.material = material
     @values << edge
     edge
+  end
+
+  def add_component_instance(definition, transformation: nil)
+    instance = Sketchup::ComponentInstance.new(definition, transformation: transformation)
+    @values << instance
+    instance
   end
 end
 
