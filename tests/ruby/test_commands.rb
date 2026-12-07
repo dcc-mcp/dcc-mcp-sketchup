@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v5', result['rule_version']
+    assert_equal 'quantity-takeoff-v6', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -1172,5 +1172,89 @@ class CommandsTest < Minitest::Test
     assert_includes result['stop_reasons'], 'max_entities'
     assert_operator result['entity_count'], :<=, 500
     assert_operator yielded, :<=, 501
+  end
+
+  # Fifth re-review: a selected leaf placed through multiple instances across
+  # multiple outer placements produces a product of paths. Each expansion
+  # branch may be small, but their combined total must honour the shared entity
+  # budget and report truncation instead of silently counting only the first
+  # 500 paths. Two inner placements x 300 outer placements = 600 paths.
+  def test_quantity_takeoff_shared_budget_flags_combined_branch_overflow
+    inner = FakeGroup.new
+    face = inner.entities.add_drawable_face(square_points)
+    face.parent = inner
+    model.register(face)
+
+    outer = FakeGroup.new
+    2.times { outer.entities.add_component_instance(inner) }
+    300.times { model.entities.add_component_instance(outer) }
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_entities'
+    assert_operator result['entity_count'], :<=, DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS
+  end
+
+  # Fifth re-review: an instance path deeper than the expansion limit cannot
+  # carry its outer transforms and tags, so it must be discarded with a
+  # max_depth stop reason rather than measured as an untagged, unscaled face.
+  def test_quantity_takeoff_rejects_overdeep_selected_instance_path
+    leaf_def = FakeGroup.new
+    face = leaf_def.entities.add_drawable_face(square_points)
+    face.parent = leaf_def
+    model.register(face)
+
+    current = leaf_def
+    (DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_DEPTH + 2).times do
+      outer = FakeGroup.new
+      outer.entities.add_component_instance(current)
+      current = outer
+    end
+    instance = model.entities.add_component_instance(current)
+    instance.layer = Sketchup::Layer.new('Outer')
+    model.register(instance)
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_depth'
+    assert_nil result['rows'].find { |row| row['tag'] == 'Untagged' && row['face_count'] > 0 }
+  end
+
+  # Fifth re-review: the entity budget must be shared across every collection,
+  # not reset per collection. A chain of groups whose child collections each
+  # hold many entities must stop once the cumulative budget is spent, instead
+  # of enumerating thousands of items while reporting only 500.
+  def test_quantity_takeoff_shares_budget_across_child_collections
+    root = model.entities.add_group
+    yielded = 0
+    instrument = lambda do |collection|
+      collection.define_singleton_method(:each) do |&block|
+        @values.each do |item|
+          yielded += 1
+          block.call(item)
+        end
+      end
+    end
+    instrument.call(root.entities)
+    current = root
+    8.times do
+      child = current.entities.add_group
+      instrument.call(child.entities)
+      600.times { child.entities.add_drawable_edge(1.0) }
+      current = child
+    end
+
+    # A non-matching filter skips geometry reads so the counter reflects
+    # traversal enumeration only, not the separate shell-face cap.
+    result = @commands.execute(
+      'model.quantity_takeoff', 'filters' => { 'tag' => ['NoSuchTag'] }
+    )
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_entities'
+    assert_operator yielded, :<=, DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS + 1
   end
 end

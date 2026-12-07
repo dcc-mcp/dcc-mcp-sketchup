@@ -16,8 +16,42 @@ module DccMcp
       MAX_TAKEOFF_SHELL_FACES = 500
       MAX_TAKEOFF_OPENINGS = 200
       MAX_TAKEOFF_LOOP_VERTICES = 256
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v5'
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v6'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
+
+      # One enumeration budget for an entire takeoff run. Every host item
+      # pulled from a collection (roots, children, definition instances) draws
+      # from the same counter, so a deep tree of individually small collections
+      # cannot silently visit far more than the cap. Truncation is recorded at
+      # the moment the cap is hit, never lost to an early return. The budget's
+      # stop_reasons is the single source of truth for the run's truncation.
+      class TakeoffBudget
+        attr_reader :used, :stop_reasons
+
+        def initialize(limit)
+          @limit = limit
+          @used = 0
+          @stop_reasons = []
+        end
+
+        def consume
+          if @used >= @limit
+            stop('max_entities')
+            false
+          else
+            @used += 1
+            true
+          end
+        end
+
+        def exhausted?
+          @used >= @limit
+        end
+
+        def stop(reason)
+          @stop_reasons << reason unless @stop_reasons.include?(reason)
+        end
+      end
       TAKEOFF_UNIT_SYMBOLS = {
         'inches' => 'in', 'feet' => 'ft', 'millimeters' => 'mm',
         'centimeters' => 'cm', 'meters' => 'm'
@@ -195,7 +229,11 @@ module DccMcp
 
         rows_by_key = {}
         visited = 0
-        stop_reasons = []
+        # One budget shared by root/path resolution, the traversal stack and
+        # every child/instance collection. Its stop_reasons are the run's single
+        # source of truth for truncation.
+        budget = TakeoffBudget.new(MAX_TAKEOFF_IDS)
+        stop_reasons = budget.stop_reasons
         # An explicit stack keeps deep hierarchies off the Ruby call stack.
         # Each frame carries the inherited tag/material, the full accumulated
         # 3x3 transform and the instance path from model space to the entity.
@@ -206,22 +244,18 @@ module DccMcp
         if selection
           selection.each { |item| root_ids[takeoff_entity_key(item)] = true }
         end
-        # Enumerate roots and instance paths under the same entity budget that
-        # bounds the traversal itself, so a huge selection or a heavily placed
-        # definition cannot be copied in full before the cap is applied.
+        # Resolve roots and instance paths under the same shared budget that
+        # bounds the traversal, so a huge selection or heavily placed definition
+        # cannot be copied in full before the cap is applied.
         paths = []
-        path_overflow = false
-        takeoff_bounded_enum(selection || model.entities, stop_reasons) do |item|
+        takeoff_bounded_enum(selection || model.entities, budget) do |item|
           takeoff_check_deadline!
-          takeoff_instance_paths(item, stop_reasons).each do |path|
-            if paths.length >= MAX_TAKEOFF_IDS
-              path_overflow = true
-              break
-            end
+          takeoff_instance_paths(item, budget).each do |path|
+            break unless budget.consume
+
             paths << path
           end
         end
-        takeoff_stop(stop_reasons, 'max_entities') if path_overflow
         # An entity reached through its placing instance and the instance
         # itself resolve to the same path: dedup by full path key. Also drop a
         # root when one of its ancestors is itself a selected root, so
@@ -244,10 +278,9 @@ module DccMcp
           item, tag, material, matrix, depth, path = stack.pop
           takeoff_check_deadline!
           next unless item.respond_to?(:valid?) && item.valid?
-          if visited >= MAX_TAKEOFF_IDS
-            takeoff_stop(stop_reasons, 'max_entities')
-            break
-          end
+          # Every stack frame was admitted by a budgeted enumeration above
+          # (a root, an instance or a child), so no extra consume is needed
+          # here: counting again would halve the cap for ordinary models.
           visited += 1
 
           own_tag = takeoff_tag(item)
@@ -283,11 +316,9 @@ module DccMcp
           child_matrix = takeoff_compose_matrix(matrix, item)
           child_path = ([item] + (path || [])).uniq
           pending = []
-          takeoff_bounded_enum(children, stop_reasons) do |child|
-            if visited + pending.length >= MAX_TAKEOFF_IDS
-              takeoff_stop(stop_reasons, 'max_entities')
-              break
-            end
+          takeoff_bounded_enum(children, budget) do |child|
+            next unless budget.consume
+
             pending << child
           end
           pending.reverse_each do |child|
@@ -380,27 +411,38 @@ module DccMcp
       # no transform of their own, so each definition frame is replaced by the
       # instances that place it, repeatedly until no definition frames remain;
       # the definition is kept beside its instance for tag/material inheritance.
-      def takeoff_instance_paths(entity, stop_reasons)
+      def takeoff_instance_paths(entity, budget)
         takeoff_check_deadline!
-        takeoff_expand_path([entity] + takeoff_parent_path(entity), stop_reasons, 0)
+        takeoff_expand_path([entity] + takeoff_parent_path(entity, budget), budget, 0)
       end
 
       # Walk outward from a selected entity to the model root. A definition
       # frame is replaced by each instance that places it (kept beside the
       # definition so its tag/material still inherit), then the instance's
       # own parent chain is appended so definitions nested inside other
-      # definitions reach their outer placements too.
-      def takeoff_expand_path(path, stop_reasons, depth)
-        return [path.first(MAX_TAKEOFF_IDS)] if depth >= MAX_TAKEOFF_DEPTH
-
+      # definitions reach their outer placements too. Every placement comes
+      # from the shared budget, so branches cannot each spend a fresh cap and
+      # a product of placements cannot be copied past the total limit.
+      def takeoff_expand_path(path, budget, depth)
         index = path.each_index.find do |position|
           takeoff_definition?(path[position]) && !takeoff_placed_by?(path, position)
         end
+        # No definition frame left to resolve: this path reaches the model
+        # root with its full transform and tag context and is complete.
         return [path] if index.nil?
+
+        # An unresolved definition past the expansion depth cannot be measured
+        # correctly (its placing instance's scale and tag would be missing).
+        # Drop the path and flag the depth truncation rather than report a
+        # wrong value as complete.
+        if depth >= MAX_TAKEOFF_DEPTH
+          budget.stop('max_depth')
+          return []
+        end
 
         definition = path[index]
         placements = []
-        takeoff_bounded_enum(definition.instances, stop_reasons) do |instance|
+        takeoff_bounded_enum(definition.instances, budget) do |instance|
           takeoff_check_deadline!
           placements << instance
         end
@@ -408,16 +450,13 @@ module DccMcp
 
         expanded = []
         placements.each do |instance|
-          outer = takeoff_parent_path(instance)
+          outer = takeoff_parent_path(instance, budget)
           grown = path[0...index] + [instance, definition] + outer + path[(index + 1)..-1]
-          takeoff_expand_path(grown, stop_reasons, depth + 1).each do |complete|
-            return expanded.first(MAX_TAKEOFF_IDS) if expanded.length >= MAX_TAKEOFF_IDS
-
+          takeoff_expand_path(grown, budget, depth + 1).each do |complete|
             expanded << complete
           end
         end
-        takeoff_stop(stop_reasons, 'max_entities') if expanded.length >= MAX_TAKEOFF_IDS
-        expanded.first(MAX_TAKEOFF_IDS)
+        expanded
       end
 
       # A definition is a container that is placed through instances rather
@@ -436,26 +475,29 @@ module DccMcp
           takeoff_entity_key(previous.definition) == takeoff_entity_key(path[index])
       end
 
-      # Enumerate a collection under the shared entity budget, yielding at
-      # most one item past the cap so the caller can report truncation. This
-      # bounds the work done by host collections (root entities, definition
-      # instances, child entities) before they are materialised into arrays.
-      def takeoff_bounded_enum(collection, stop_reasons)
+      # Enumerate a collection under the shared budget. Host items stop being
+      # pulled as soon as the budget is spent, so a deep tree of individually
+      # small collections cannot visit far more than the cap in total. When an
+      # item is refused, 'max_entities' is recorded at that point: either the
+      # block's consume call refuses it, or the exhausted check here stops the
+      # collection before yielding it.
+      def takeoff_bounded_enum(collection, budget)
         return unless collection.respond_to?(:each)
 
-        seen = 0
         collection.each do |item|
-          seen += 1
-          if seen > MAX_TAKEOFF_IDS
-            takeoff_stop(stop_reasons, 'max_entities')
+          if budget.exhausted?
+            budget.stop('max_entities')
             break
           end
           yield item
         end
       end
 
-      # Walk parent links from an entity's immediate parent outwards.
-      def takeoff_parent_path(entity)
+      # Walk parent links from an entity's immediate parent outwards. The walk
+      # is capped at the depth limit; a definition chain that cannot be fully
+      # resolved within that many frames is discarded by takeoff_expand_path
+      # with a max_depth stop reason rather than measured incompletely.
+      def takeoff_parent_path(entity, _budget)
         path = []
         seen = {}
         current = entity
