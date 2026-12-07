@@ -423,10 +423,15 @@ class FakeGroupEntities
 
   def add_component_instance(definition, transformation: nil)
     instance = Sketchup::ComponentInstance.new(definition, transformation: transformation)
+    # A host instance placed inside a container reports that container as its
+    # parent; takeoff uses it to resolve nested definition paths outward.
+    instance.parent = @group if @group
     @values << instance
     # Register definition members so they can be resolved by persistent_id as
-    # explicit selections, like a host entity picked inside a component.
-    definition&.entities&.to_a&.each { |member| @model.register(member) }
+    # explicit selections, like a host entity picked inside a component. A
+    # definition owned by a group has no model reference; use the active one.
+    registry = @model || Sketchup.active_model
+    definition&.entities&.to_a&.each { |member| registry.register(member) }
     instance
   end
 

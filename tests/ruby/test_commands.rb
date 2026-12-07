@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v4', result['rule_version']
+    assert_equal 'quantity-takeoff-v5', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -1100,5 +1100,77 @@ class CommandsTest < Minitest::Test
     assert_equal 1, contributors.count(instance.persistent_id)
     assert_equal contributors.length, row['entity_count']
     assert_in_delta 8.0, row['solid_volume'], 1e-9
+  end
+
+  # Fourth re-review: a leaf face inside two nested component definitions,
+  # each placed more than once, must resolve through every placing instance.
+  # Selecting the leaf alone yields one row per outer placement with that
+  # instance's scale and tag; selecting both outer instances together with
+  # the leaf must not add an extra untagged 1 in2 row.
+  def test_quantity_takeoff_resolves_double_nested_instance_paths
+    inner = FakeGroup.new
+    face = inner.entities.add_drawable_face(square_points)
+    face.parent = inner
+    model.register(face)
+
+    outer = FakeGroup.new
+    inner_instance = outer.entities.add_component_instance(
+      inner, transformation: Geom::ScaleTransform.new(2.0, 2.0, 1.0)
+    )
+    model.register(inner_instance)
+
+    first = model.entities.add_component_instance(
+      outer, transformation: Geom::ScaleTransform.new(2.0, 2.0, 1.0)
+    )
+    first.layer = Sketchup::Layer.new('Walls A')
+    model.register(first)
+    second = model.entities.add_component_instance(
+      outer, transformation: Geom::ScaleTransform.new(3.0, 3.0, 1.0)
+    )
+    second.layer = Sketchup::Layer.new('Walls B')
+    model.register(second)
+
+    leaf = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )['rows']
+    assert_equal 2, leaf.length
+    a = leaf.find { |row| row['tag'] == 'Walls A' }
+    b = leaf.find { |row| row['tag'] == 'Walls B' }
+    assert_in_delta 16.0, a['face_area'], 1e-9
+    assert_equal 1, a['face_count']
+    assert_in_delta 36.0, b['face_area'], 1e-9
+    assert_equal 1, b['face_count']
+
+    mixed = @commands.execute(
+      'model.quantity_takeoff',
+      'unit' => 'inches',
+      'selection_ids' => [first.persistent_id, second.persistent_id, face.persistent_id]
+    )['rows']
+    assert_equal 2, mixed.length
+    assert_nil mixed.find { |row| row['tag'] == 'Untagged' }
+    assert_in_delta 16.0, mixed.find { |row| row['tag'] == 'Walls A' }['face_area'], 1e-9
+    assert_in_delta 36.0, mixed.find { |row| row['tag'] == 'Walls B' }['face_area'], 1e-9
+  end
+
+  # Fourth re-review: the entity budget must bound actual host enumeration,
+  # not just the count of visited entities. Instrument the root collection's
+  # each so we can assert it never yields more than the cap plus one sentinel.
+  def test_quantity_takeoff_budget_bounds_root_enumeration
+    2000.times { model.entities.add_drawable_edge(1.0) }
+    yielded = 0
+    model.entities.define_singleton_method(:each) do |&block|
+      @values.each do |item|
+        yielded += 1
+        break if yielded > DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS + 1
+
+        block.call(item)
+      end
+    end
+
+    result = @commands.execute('model.quantity_takeoff', {})
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_entities'
+    assert_operator result['entity_count'], :<=, 500
+    assert_operator yielded, :<=, 501
   end
 end

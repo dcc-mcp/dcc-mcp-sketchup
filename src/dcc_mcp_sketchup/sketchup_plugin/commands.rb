@@ -16,7 +16,7 @@ module DccMcp
       MAX_TAKEOFF_SHELL_FACES = 500
       MAX_TAKEOFF_OPENINGS = 200
       MAX_TAKEOFF_LOOP_VERTICES = 256
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v4'
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v5'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
       TAKEOFF_UNIT_SYMBOLS = {
         'inches' => 'in', 'feet' => 'ft', 'millimeters' => 'mm',
@@ -31,8 +31,8 @@ module DccMcp
         'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, unassigned when neither is set, and mixed when a row has both direct and inherited contributions; tag_sources and material_sources list every source seen',
         'instance_transform' => 'measurements use the full accumulated parent-to-entity 3x3 transform, including component instances and groups; lengths, areas and volumes use direction-specific scaling, and mirrored geometry counts positively',
         'openings' => 'inner loops whose area is at or above min_opening_area (in area_unit squared) are deducted from face area; through-holes in a closed shell are deducted by the signed-tetrahedron shell formula, which counts every loop of every face',
-        'traversal' => 'traversal stops at entity, depth, shell, loop and row limits; stop_reasons lists every limit actually hit, a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
-        'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path, resolving a definition child through its placing instance; otherwise the whole model root is traversed'
+        'traversal' => 'traversal stops at entity, depth, shell, loop and row limits; the entity limit bounds actual enumeration of roots, children and instance paths, not just visited entities, and stop_reasons lists every limit actually hit; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
+        'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path; a definition child is resolved through every placing instance up to the model root, so nested instance transforms and tags are preserved; selecting a container and a descendant measures each full instance path once; otherwise the whole model root is traversed'
       }.freeze
       ADAPTER_VERSION = '0.3.4' # x-release-please-version
       OPTION_KEY_PATTERN = /\A[a-z][a-z0-9_]{0,63}\z/.freeze
@@ -196,23 +196,36 @@ module DccMcp
         rows_by_key = {}
         visited = 0
         stop_reasons = []
-        roots = selection || model.entities.to_a
         # An explicit stack keeps deep hierarchies off the Ruby call stack.
         # Each frame carries the inherited tag/material, the full accumulated
         # 3x3 transform and the instance path from model space to the entity.
-        # Resolving a selected definition child through its placing instance
-        # preserves that instance's scale and tag; tracking how often each
-        # occurrence is reached keeps distinct instances independent while
-        # counting a child under a selected container only once.
-        paths = roots.flat_map { |item| takeoff_instance_paths(item) }
-        # A definition child reached through its placing instance and the
-        # instance itself resolve to the same path: dedup by full path key.
-        # Also drop a root when one of its ancestors is itself a selected root,
-        # so selecting a container and its child measures the child only once.
-        root_entities = paths.map { |path| path.first }
-        root_ids = root_entities.each_with_object({}) do |item, seen|
-          seen[takeoff_entity_key(item)] = true
+        # Resolving a selected definition child through every placing instance
+        # preserves each occurrence's scale and tag; distinct instances stay
+        # independent while a child under a selected container is visited once.
+        root_ids = {}
+        if selection
+          selection.each { |item| root_ids[takeoff_entity_key(item)] = true }
         end
+        # Enumerate roots and instance paths under the same entity budget that
+        # bounds the traversal itself, so a huge selection or a heavily placed
+        # definition cannot be copied in full before the cap is applied.
+        paths = []
+        path_overflow = false
+        takeoff_bounded_enum(selection || model.entities, stop_reasons) do |item|
+          takeoff_check_deadline!
+          takeoff_instance_paths(item, stop_reasons).each do |path|
+            if paths.length >= MAX_TAKEOFF_IDS
+              path_overflow = true
+              break
+            end
+            paths << path
+          end
+        end
+        takeoff_stop(stop_reasons, 'max_entities') if path_overflow
+        # An entity reached through its placing instance and the instance
+        # itself resolve to the same path: dedup by full path key. Also drop a
+        # root when one of its ancestors is itself a selected root, so
+        # selecting a container and its child measures the child only once.
         seen_paths = {}
         stack = []
         paths.each do |path|
@@ -267,14 +280,17 @@ module DccMcp
           end
           children = takeoff_children(item)
           next if children.nil?
-          children = children.to_a
-          if visited + children.length > MAX_TAKEOFF_IDS
-            takeoff_stop(stop_reasons, 'max_entities')
-            children = children.first([MAX_TAKEOFF_IDS - visited, 0].max)
-          end
           child_matrix = takeoff_compose_matrix(matrix, item)
           child_path = ([item] + (path || [])).uniq
-          children.reverse_each do |child|
+          pending = []
+          takeoff_bounded_enum(children, stop_reasons) do |child|
+            if visited + pending.length >= MAX_TAKEOFF_IDS
+              takeoff_stop(stop_reasons, 'max_entities')
+              break
+            end
+            pending << child
+          end
+          pending.reverse_each do |child|
             stack << [child, tag, material, child_matrix, depth + 1, [child] + child_path]
           end
         end
@@ -355,34 +371,87 @@ module DccMcp
       # Resolve the placing paths for a selected entity. SketchUp reports the
       # active instance path via Model#active_path, but an explicit selection
       # may be deeper than the last edited context. An entity whose parent is a
-      # component definition needs the instance(s) that place it: walking model
-      # entities finds every occurrence, so a face shared by two instances is
-      # measured twice with distinct scale/tag, while selecting the instance
-      # and that face yields one occurrence.
+      # component definition needs the instance(s) that place it: every
+      # occurrence is measured with its own accumulated scale and tag, while
+      # selecting the instance and that face yields one occurrence.
       #
-      # A path is an array of entities starting with the measured entity and
-      # walking outward through its containers, ending at a model-root entity.
-      def takeoff_instance_paths(entity)
-        chain = takeoff_parent_path(entity)
-        return [[entity]] if chain.empty?
+      # A path runs from the measured entity outwards through its containers
+      # and placing instances, ending at a model-root entity. Definitions have
+      # no transform of their own, so each definition frame is replaced by the
+      # instances that place it, repeatedly until no definition frames remain;
+      # the definition is kept beside its instance for tag/material inheritance.
+      def takeoff_instance_paths(entity, stop_reasons)
+        takeoff_check_deadline!
+        takeoff_expand_path([entity] + takeoff_parent_path(entity), stop_reasons, 0)
+      end
 
-        paths = [[entity] + chain]
-        # A definition has no transformation of its own: SketchUp places it
-        # through ComponentInstance objects. Replace the definition frame with
-        # each instance that places it so the leaf inherits the instance's
-        # scale, tag and material. The definition's own containers are kept.
-        definition = chain.first
-        if definition.respond_to?(:entities) && definition.respond_to?(:instances)
-          placements = definition.instances.to_a
-          unless placements.empty?
-            # Keep the definition frame for tag/material inheritance even
-            # though the instance frame supplies the transformation.
-            paths = placements.map do |instance|
-              [entity, instance, definition] + takeoff_parent_path(instance)
-            end
+      # Walk outward from a selected entity to the model root. A definition
+      # frame is replaced by each instance that places it (kept beside the
+      # definition so its tag/material still inherit), then the instance's
+      # own parent chain is appended so definitions nested inside other
+      # definitions reach their outer placements too.
+      def takeoff_expand_path(path, stop_reasons, depth)
+        return [path.first(MAX_TAKEOFF_IDS)] if depth >= MAX_TAKEOFF_DEPTH
+
+        index = path.each_index.find do |position|
+          takeoff_definition?(path[position]) && !takeoff_placed_by?(path, position)
+        end
+        return [path] if index.nil?
+
+        definition = path[index]
+        placements = []
+        takeoff_bounded_enum(definition.instances, stop_reasons) do |instance|
+          takeoff_check_deadline!
+          placements << instance
+        end
+        return [path] if placements.empty?
+
+        expanded = []
+        placements.each do |instance|
+          outer = takeoff_parent_path(instance)
+          grown = path[0...index] + [instance, definition] + outer + path[(index + 1)..-1]
+          takeoff_expand_path(grown, stop_reasons, depth + 1).each do |complete|
+            return expanded.first(MAX_TAKEOFF_IDS) if expanded.length >= MAX_TAKEOFF_IDS
+
+            expanded << complete
           end
         end
-        paths
+        takeoff_stop(stop_reasons, 'max_entities') if expanded.length >= MAX_TAKEOFF_IDS
+        expanded.first(MAX_TAKEOFF_IDS)
+      end
+
+      # A definition is a container that is placed through instances rather
+      # than being directly visible in model space.
+      def takeoff_definition?(entity)
+        entity.respond_to?(:instances) && entity.respond_to?(:entities)
+      end
+
+      # True when the frame just inside a definition is the instance that
+      # places it, so that definition has already been expanded in this path.
+      def takeoff_placed_by?(path, index)
+        return false if index.zero?
+
+        previous = path[index - 1]
+        previous.respond_to?(:definition) && previous.definition &&
+          takeoff_entity_key(previous.definition) == takeoff_entity_key(path[index])
+      end
+
+      # Enumerate a collection under the shared entity budget, yielding at
+      # most one item past the cap so the caller can report truncation. This
+      # bounds the work done by host collections (root entities, definition
+      # instances, child entities) before they are materialised into arrays.
+      def takeoff_bounded_enum(collection, stop_reasons)
+        return unless collection.respond_to?(:each)
+
+        seen = 0
+        collection.each do |item|
+          seen += 1
+          if seen > MAX_TAKEOFF_IDS
+            takeoff_stop(stop_reasons, 'max_entities')
+            break
+          end
+          yield item
+        end
       end
 
       # Walk parent links from an entity's immediate parent outwards.
@@ -412,7 +481,13 @@ module DccMcp
       # and its own shell are measured.
       def takeoff_start_matrix(path)
         matrix = takeoff_identity
-        path.drop(1).reverse_each { |ancestor| matrix = takeoff_compose_matrix(matrix, ancestor) }
+        path.drop(1).reverse_each do |ancestor|
+          # Definitions have no transformation of their own; their placing
+          # instance (already in the path) supplies it.
+          next if takeoff_definition?(ancestor)
+
+          matrix = takeoff_compose_matrix(matrix, ancestor)
+        end
         matrix
       end
 
