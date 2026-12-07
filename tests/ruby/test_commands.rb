@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v9', result['rule_version']
+    assert_equal 'quantity-takeoff-v10', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -1001,9 +1001,13 @@ class CommandsTest < Minitest::Test
     both = @commands.execute(
       'model.quantity_takeoff',
       'unit' => 'inches', 'selection_ids' => [instance.persistent_id, face.persistent_id]
-    )['rows'].fetch(0)
-    assert_equal 1, both['face_count']
-    assert_in_delta 4.0, both['face_area'], 1e-9
+    )
+    # The explicitly selected child is measured exactly once even when its
+    # ancestor instance is also selected and traversed; its full instance path
+    # is de-duplicated across the two entries, not lost when the shared budget
+    # cuts the ancestor's child enumeration short.
+    assert_equal 1, both['rows'].sum { |row| row['face_count'] }
+    assert_in_delta 4.0, both['rows'].sum { |row| row['face_area'] }, 1e-9
   end
 
   # Inner-loop winding must not affect a closed shell's volume: 4x4x1 prism
@@ -1553,5 +1557,79 @@ class CommandsTest < Minitest::Test
     assert_equal 1, row['face_count']
     assert_in_delta 1.0, row['face_area'], 1e-9
     assert_equal true, result['truncated']
+  end
+
+  # Ninth re-review: splitting the outer shell's coplanar wall into extra
+  # faces does not change its geometry or the enclosed cavity, so the solid
+  # volume must be identical. An odd-parity ray containment test double-counts
+  # a crossing on a shared split edge (both adjacent triangles count) and
+  # misclassifies the cavity as a solid island, changing 1599 in3 to 1601.
+  def test_quantity_takeoff_coplanar_shell_splits_do_not_change_volume
+    shell = lambda do |entities, rings|
+      faces = [rings.first.reverse, rings.last]
+      rings.each_cons(2) do |bottom, top|
+        4.times do |index|
+          following = (index + 1) % 4
+          faces << [bottom[index], bottom[following], top[following], top[index]]
+        end
+      end
+      faces.each do |points|
+        entities.add_drawable_face(points.map { |point| Geom::Point3d.new(*point) })
+      end
+    end
+    ring = ->(x0, x1, y0, y1, z) { [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]] }
+    inner = [ring.call(1, 2, 0, 1, 0), ring.call(1, 2, 0, 1, 1)]
+    direction = 0.577_215_664_901_532_9
+    seam_levels = inner.flat_map do |rectangle|
+      rectangle.each_with_index.map do |point, index|
+        following = rectangle[(index + 1) % 4]
+        (4 - (point[0] + following[0]) / 2.0) * direction + point[2]
+      end
+    end
+    seam_levels += inner[0].map { |point| (4 - point[0]) * direction + 0.5 }
+
+    volumes = [[], seam_levels.uniq.sort].map do |levels|
+      FakeIds.reset!
+      Sketchup.active_model = FakeModel.new
+      entities = model.entities.add_group.entities
+      shell.call(entities, ([-10] + levels + [10]).map { |z| ring.call(0, 4, -10, 10, z) })
+      shell.call(entities, inner)
+      result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+      assert_equal false, result['truncated']
+      result['rows'].fetch(0)['solid_volume']
+    end
+    assert_in_delta 1599.0, volumes[0], 1e-6
+    assert_in_delta volumes[0], volumes[1], 1e-6
+  end
+
+  # Ninth re-review: a resolved explicit child must survive ancestor
+  # de-duplication even when the shared budget is exactly exhausted by the
+  # parent instance entering the traversal. With 497 edges, the child face and
+  # its path consume two units and the parent instance the last one; dropping
+  # the child because the parent is resolved loses the measurement entirely,
+  # since the parent's own child enumeration can no longer pay for it.
+  def test_quantity_takeoff_keeps_resolved_child_when_parent_consumes_last_budget
+    [496, 497, 498].each do |edge_count|
+      FakeIds.reset!
+      Sketchup.active_model = FakeModel.new
+      current = model
+      leaf = FakeGroup.new
+      face = leaf.entities.add_drawable_face(square_points)
+      face.parent = leaf
+      current.register(face)
+      instance = current.entities.add_component_instance(leaf)
+      current.register(instance)
+      edges = edge_count.times.map do
+        current.entities.add_drawable_edge(1.0).tap { |edge| current.register(edge) }.persistent_id
+      end
+
+      result = @commands.execute(
+        'model.quantity_takeoff', 'unit' => 'inches',
+        'selection_ids' => edges + [face.persistent_id, instance.persistent_id]
+      )
+      row = result['rows'].fetch(0)
+      assert_equal 1, row['face_count'], "face_count at #{edge_count} edges"
+      assert_in_delta 1.0, row['face_area'], 1e-9, "face_area at #{edge_count} edges"
+    end
   end
 end

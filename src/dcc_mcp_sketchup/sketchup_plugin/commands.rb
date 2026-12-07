@@ -16,7 +16,7 @@ module DccMcp
       MAX_TAKEOFF_SHELL_FACES = 500
       MAX_TAKEOFF_OPENINGS = 200
       MAX_TAKEOFF_LOOP_VERTICES = 256
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v9'
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v10'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
 
       # One enumeration budget for an entire takeoff run. Every host item
@@ -60,7 +60,7 @@ module DccMcp
         'face_area' => 'true 3D effective face area: outer polygon minus qualifying openings, computed in cubic space by the Newell normal method, scaled by the accumulated instance/group transform and converted to area_unit',
         'face_count' => 'count of drawable faces in scope',
         'edge_length' => 'sum of edge.length (inches) scaled along its real 3D direction from Edge#start/#end (Vertex#position in hosts) through the accumulated transform, then converted to length_unit',
-        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls. Inner loops are normalized against their own face outer loop before closure, adjacency and integration so winding direction does not change the result. Face orientation is made consistent across shared edges within each connected component; a shell whose orientation conflicts is rejected. Independent solids each contribute their absolute volume even when oppositely wound, while a genuinely nested cavity subtracts from its container; a truncated shell or one with capped openings contributes no volume. The result is scaled by the accumulated transform and converted to volume_unit; open shells contribute zero',
+        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls. Inner loops are normalized against their own face outer loop before closure, adjacency and integration so winding direction does not change the result. Face orientation is made consistent across shared edges within each connected component; a shell whose orientation conflicts is rejected. Independent solids each contribute their absolute volume even when oppositely wound, while a genuinely nested cavity subtracts from its container; nesting is decided by the signed solid angle subtended by each shell at a point on another shell surface, which stays correct when a coplanar face is split into extra triangles. A truncated shell or one with capped openings contributes no volume. The result is scaled by the accumulated transform and converted to volume_unit; open shells contribute zero',
         'component_instances' => 'count of component instance leaves in scope',
         'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, unassigned when neither is set, and mixed when a row has both direct and inherited contributions; tag_sources and material_sources list every source seen',
         'instance_transform' => 'measurements use the full accumulated parent-to-entity 3x3 transform, including component instances and groups; lengths, areas and volumes use direction-specific scaling, and mirrored geometry counts positively',
@@ -244,7 +244,6 @@ module DccMcp
         # bounds the traversal, so a huge selection or heavily placed definition
         # cannot be copied in full before the cap is applied.
         paths = []
-        resolved_roots = {}
         takeoff_bounded_enum(selection || model.entities, budget) do |item|
           takeoff_check_deadline!
           # Each root draws once from the shared budget; resolved instance
@@ -252,26 +251,20 @@ module DccMcp
           # here again nearly emptied the cap for heavily placed definitions.
           next unless budget.consume
 
-          item_paths = takeoff_instance_paths(item, budget)
-          # Remember only roots that actually produced a path. An ancestor that
-          # was selected but never admitted (budget spent, deadline, unresolvable
-          # path) is not traversed, so its children must stay in the stack.
-          unless item_paths.empty?
-            resolved_roots[takeoff_entity_key(item)] = true
-            item_paths.each { |path| paths << path }
-          end
+          takeoff_instance_paths(item, budget).each { |path| paths << path }
         end
         # An entity reached through its placing instance and the instance
-        # itself resolve to the same path: dedup by full path key. Also drop a
-        # root when one of its ancestors is itself a resolved root, so selecting
-        # a container and its child measures the child only once -- while a
-        # resolved child survives when its ancestor never entered the traversal.
+        # itself resolve to the same path: dedup by full path key. Every
+        # explicitly resolved path stays in the stack, including a child whose
+        # ancestor was also selected. Duplicate measurement is prevented later,
+        # when traversal would reach the same full path: dropping it here would
+        # lose the child entirely if the ancestor's child enumeration is cut off
+        # by the shared budget before it gets there.
         seen_paths = {}
         stack = []
         paths.each do |path|
           key = takeoff_path_key(path)
           next if seen_paths[key]
-          next if path.drop(1).any? { |ancestor| resolved_roots[takeoff_entity_key(ancestor)] }
 
           seen_paths[key] = true
           inherited = takeoff_inherited(path)
@@ -324,6 +317,13 @@ module DccMcp
           pending = []
           takeoff_bounded_enum(children, budget) do |child|
             next unless budget.consume
+            # A child reached here may also have been selected explicitly and
+            # resolved into its own root path. Skip it when that full instance
+            # path is already queued: otherwise the traversal would measure it
+            # twice, while dropping the explicit root instead would lose the
+            # measurement entirely once the shared budget cuts this enumeration
+            # short before the child is reached.
+            next if seen_paths[takeoff_path_key([child] + child_path)]
 
             pending << child
           end
@@ -522,9 +522,14 @@ module DccMcp
       end
 
       # Identity of an instance path. A definition child reached through two
-      # different instances has two distinct path keys.
+      # different instances has two distinct path keys. A resolved path keeps
+      # the definition beside its placing instance, while a traversal path
+      # carries only the instance; drop that definition frame so the two forms
+      # of the same full path compare equal and de-duplicate correctly.
       def takeoff_path_key(path)
-        path.map { |entity| takeoff_entity_key(entity) }
+        path.each_with_index.reject do |entity, index|
+          index.positive? && takeoff_placed_by?(path, index) && takeoff_definition?(entity)
+        end.map { |entity, _index| takeoff_entity_key(entity) }
       end
 
       # Accumulated transform for a selected entity: compose the transforms of
@@ -1022,7 +1027,10 @@ module DccMcp
               queue << neighbour
             end
           end
-          components << { indices: indices, volume: signed.abs, signed: signed }
+          components << {
+            indices: indices, volume: signed.abs, signed: signed,
+            flipped: indices.to_h { |index| [index, relative[index]] }
+          }
         end
 
         # Containment depth decides the sign: a cavity inside a solid is at
@@ -1032,7 +1040,7 @@ module DccMcp
         # volume whatever their relative orientation.
         containment = components.map do |component|
           components.map do |other|
-            !other.equal?(component) && takeoff_shell_contains?(component, other, faces)
+            !other.equal?(component) && takeoff_shell_contains?(component, other, faces, other[:flipped])
           end
         end
         volume = components.each_with_index.sum do |component, index|
@@ -1067,62 +1075,62 @@ module DccMcp
         points
       end
 
-      # Containment test for nested closed components. A candidate is inside
-      # another shell when any point of its own surface lies inside the other
-      # shell (odd crossing parity along an off-axis ray). A surface point is
-      # used instead of a centroid because two shells sharing the same centre
-      # make a centroid-based test report mutual containment. The irrational
-      # direction avoids axis-aligned edges in axis-built models.
-      def takeoff_shell_contains?(component, other, faces)
+      # Containment test for nested closed components. A candidate lies inside
+      # another shell when a point of its own surface is strictly inside that
+      # shell. We measure this by the signed solid angle subtended by the
+      # shell's oriented triangles at the point: it is +/-4*pi for a point
+      # inside a closed oriented surface and 0 outside. Unlike an odd-parity
+      # ray test, the solid angle is additive, so a ray passing exactly through
+      # a shared edge or vertex (introduced by coplanar splits) cannot make two
+      # adjacent triangles both count the crossing and flip the parity.
+      #
+      # A surface point is used instead of a centroid because two shells
+      # sharing the same centre would otherwise report mutual containment.
+      # The shell's triangles are oriented consistently with its volume by
+      # takeoff_shell_volume, using the same adjacency walk.
+      def takeoff_shell_contains?(component, other, faces, orientations)
         points = takeoff_shell_edge_points(component, faces)
-        direction = [1.0, 0.318_309_886_183_790_7, 0.577_215_664_901_532_9]
         points.any? do |origin|
           takeoff_check_deadline!
-          inside = false
+          angle = 0.0
           other[:indices].each do |index|
             shell_outer, inner_loops = faces[index]
+            flipped = orientations[index]
             ([shell_outer] + inner_loops).each do |loop|
               next if loop.length < 3
 
               (1...(loop.length - 1)).each do |vertex|
                 triangle = [loop[0], loop[vertex], loop[vertex + 1]]
-                inside = !inside if takeoff_ray_hits_triangle?(origin, direction, *triangle)
+                triangle = triangle.reverse if flipped
+                angle += takeoff_triangle_solid_angle(origin, *triangle)
               end
             end
           end
-          inside
+          angle.abs > 2.0 * Math::PI
         end
       end
 
-      # Möller-Trumbore ray/triangle intersection. Inclusive barycentric bounds
-      # mean a ray through a shared edge counts both adjacent triangles, so the
-      # crossing parity is preserved even for axis-built geometry.
-      def takeoff_ray_hits_triangle?(origin, direction, a, b, c)
-        edge1 = (0..2).map { |axis| b[axis] - a[axis] }
-        edge2 = (0..2).map { |axis| c[axis] - a[axis] }
-        h = (0..2).map do |axis|
-          next_axis = (axis + 1) % 3
-          previous_axis = (axis + 2) % 3
-          direction[next_axis] * edge2[previous_axis] - direction[previous_axis] * edge2[next_axis]
-        end
-        determinant = (0..2).sum { |axis| edge1[axis] * h[axis] }
-        return false if determinant.abs < 1e-12
+      # Signed solid angle (steradians) subtended by an oriented triangle at a
+      # point, via the atan2 formula. Its magnitude sums to 4*pi for an
+      # enclosing oriented surface and cancels to zero outside, including for
+      # points that lie exactly on a shared edge or vertex.
+      def takeoff_triangle_solid_angle(point, a, b, c)
+        av = (0..2).map { |axis| a[axis] - point[axis] }
+        bv = (0..2).map { |axis| b[axis] - point[axis] }
+        cv = (0..2).map { |axis| c[axis] - point[axis] }
+        determinant =
+          av[0] * (bv[1] * cv[2] - bv[2] * cv[1]) +
+          av[1] * (bv[2] * cv[0] - bv[0] * cv[2]) +
+          av[2] * (bv[0] * cv[1] - bv[1] * cv[0])
+        lengths = [av, bv, cv].map { |vec| Math.sqrt(vec.sum { |value| value * value }) }
+        return 0.0 if lengths.any?(&:zero?)
 
-        inverse = 1.0 / determinant
-        displacement = (0..2).map { |axis| origin[axis] - a[axis] }
-        u = (0..2).sum { |axis| displacement[axis] * h[axis] } * inverse
-        return false if u < -1e-9 || u > 1.0 + 1e-9
-
-        q = (0..2).map do |axis|
-          next_axis = (axis + 1) % 3
-          previous_axis = (axis + 2) % 3
-          displacement[next_axis] * edge1[previous_axis] - displacement[previous_axis] * edge1[next_axis]
-        end
-        v = (0..2).sum { |axis| direction[axis] * q[axis] } * inverse
-        return false if v < -1e-9 || u + v > 1.0 + 1e-9
-
-        t = (0..2).sum { |axis| edge2[axis] * q[axis] } * inverse
-        t > 1e-9
+        ab = (0..2).sum { |axis| av[axis] * bv[axis] }
+        bc = (0..2).sum { |axis| bv[axis] * cv[axis] }
+        ca = (0..2).sum { |axis| cv[axis] * av[axis] }
+        denominator = lengths[0] * lengths[1] * lengths[2] + ab * lengths[2] +
+                      bc * lengths[0] + ca * lengths[1]
+        2.0 * Math.atan2(determinant, denominator)
       end
 
       def takeoff_loop_volume(points)
