@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v8', result['rule_version']
+    assert_equal 'quantity-takeoff-v9', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -1478,5 +1478,80 @@ class CommandsTest < Minitest::Test
     row = result['rows'].fetch(0)
     assert_in_delta 12.0, row['solid_volume'], 1e-9
     assert_equal false, result['truncated']
+  end
+
+  # Eighth re-review: nested-shell volume must depend on containment depth,
+  # not on the relative winding of the two shells. A concentric cavity wound
+  # the same way as its solid still subtracts, giving 64 - 8 = 56 in3.
+  def test_quantity_takeoff_concentric_cavity_winding_is_irrelevant
+    group = model.entities.add_group
+    outer = [[0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0],
+             [0, 0, 4], [4, 0, 4], [4, 4, 4], [0, 4, 4]].map { |c| Geom::Point3d.new(*c) }
+    inner = outer.map { |point| Geom::Point3d.new(point.x * 0.5 + 1, point.y * 0.5 + 1, point.z * 0.5 + 1) }
+    cube = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+            [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| outer[i] }) }
+    # Same winding as the outer shell; the old centroid test reported mutual
+    # containment and wrongly produced 64 + 8 = 72 in3.
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| inner[i] }) }
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    row = result['rows'].fetch(0)
+    assert_in_delta 56.0, row['solid_volume'], 1e-9
+    assert_equal false, result['truncated']
+  end
+
+  # Eighth re-review: a solid island inside a cavity adds back at containment
+  # depth two. An offset cavity (4 in3) and island (1 in3) inside a 10 in cube
+  # give 1000 - 64 + 1 = 937 in3; a single `any?` outer-shell test loses the
+  # second level and returns 935 in3.
+  def test_quantity_takeoff_adds_island_nested_inside_cavity
+    group = model.entities.add_group
+    corners = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+               [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]
+    cube = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+            [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]
+    shell = lambda do |origin, size|
+      corners.map { |x, y, z| Geom::Point3d.new(origin[0] + x * size, origin[1] + y * size, origin[2] + z * size) }
+    end
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| shell.call([0, 0, 0], 10)[i] }) }
+    cavity = shell.call([1, 1, 1], 4)
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| cavity[i] }.reverse) }
+    island = shell.call([2, 2, 2], 1)
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| island[i] }) }
+
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 937.0, row['solid_volume'], 1e-9
+  end
+
+  # Eighth re-review: a resolved explicit child face must survive even when a
+  # selected ancestor never enters the traversal because the budget is spent.
+  # Ancestor de-duplication may only drop children whose ancestor was actually
+  # resolved and traversed, not every ancestor that merely appeared in the
+  # selection.
+  def test_quantity_takeoff_keeps_child_when_selected_ancestor_is_unresolved
+    leaf = FakeGroup.new
+    face = leaf.entities.add_drawable_face(square_points)
+    face.parent = leaf
+    model.register(face)
+    instance = model.entities.add_component_instance(leaf)
+    model.register(instance)
+    DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS.times do
+      model.register(model.entities.add_drawable_edge(1.0))
+    end
+
+    selection = model.entities.to_a.select { |entity| entity.is_a?(Sketchup::Edge) }
+                     .first(DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS - 2)
+                     .map(&:persistent_id)
+    selection << face.persistent_id
+    selection << instance.persistent_id
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => selection
+    )
+    row = result['rows'].fetch(0)
+    assert_equal 1, row['face_count']
+    assert_in_delta 1.0, row['face_area'], 1e-9
+    assert_equal true, result['truncated']
   end
 end

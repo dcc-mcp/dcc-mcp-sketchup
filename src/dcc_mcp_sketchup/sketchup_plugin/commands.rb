@@ -16,7 +16,7 @@ module DccMcp
       MAX_TAKEOFF_SHELL_FACES = 500
       MAX_TAKEOFF_OPENINGS = 200
       MAX_TAKEOFF_LOOP_VERTICES = 256
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v8'
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v9'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
 
       # One enumeration budget for an entire takeoff run. Every host item
@@ -240,14 +240,11 @@ module DccMcp
         # Resolving a selected definition child through every placing instance
         # preserves each occurrence's scale and tag; distinct instances stay
         # independent while a child under a selected container is visited once.
-        root_ids = {}
-        if selection
-          selection.each { |item| root_ids[takeoff_entity_key(item)] = true }
-        end
         # Resolve roots and instance paths under the same shared budget that
         # bounds the traversal, so a huge selection or heavily placed definition
         # cannot be copied in full before the cap is applied.
         paths = []
+        resolved_roots = {}
         takeoff_bounded_enum(selection || model.entities, budget) do |item|
           takeoff_check_deadline!
           # Each root draws once from the shared budget; resolved instance
@@ -255,18 +252,26 @@ module DccMcp
           # here again nearly emptied the cap for heavily placed definitions.
           next unless budget.consume
 
-          takeoff_instance_paths(item, budget).each { |path| paths << path }
+          item_paths = takeoff_instance_paths(item, budget)
+          # Remember only roots that actually produced a path. An ancestor that
+          # was selected but never admitted (budget spent, deadline, unresolvable
+          # path) is not traversed, so its children must stay in the stack.
+          unless item_paths.empty?
+            resolved_roots[takeoff_entity_key(item)] = true
+            item_paths.each { |path| paths << path }
+          end
         end
         # An entity reached through its placing instance and the instance
         # itself resolve to the same path: dedup by full path key. Also drop a
-        # root when one of its ancestors is itself a selected root, so
-        # selecting a container and its child measures the child only once.
+        # root when one of its ancestors is itself a resolved root, so selecting
+        # a container and its child measures the child only once -- while a
+        # resolved child survives when its ancestor never entered the traversal.
         seen_paths = {}
         stack = []
         paths.each do |path|
           key = takeoff_path_key(path)
           next if seen_paths[key]
-          next if path.drop(1).any? { |ancestor| root_ids[takeoff_entity_key(ancestor)] }
+          next if path.drop(1).any? { |ancestor| resolved_roots[takeoff_entity_key(ancestor)] }
 
           seen_paths[key] = true
           inherited = takeoff_inherited(path)
@@ -1020,92 +1025,73 @@ module DccMcp
           components << { indices: indices, volume: signed.abs, signed: signed }
         end
 
-        # A genuine cavity is contained by its solid and subtracts; disjoint
-        # solids (even oppositely wound) each add positively. Two components
-        # that contain each other cannot be separate closed solids: they are
-        # one shell split at the opening disks of a through-hole, and their
-        # signed fans must be summed with their relative winding preserved.
+        # Containment depth decides the sign: a cavity inside a solid is at
+        # depth 1 (subtract), an island inside that cavity at depth 2 (add),
+        # and a disjoint solid at depth 0 (add). Winding never decides sign,
+        # so two identical shells at the same centre always yield the same
+        # volume whatever their relative orientation.
         containment = components.map do |component|
           components.map do |other|
             !other.equal?(component) && takeoff_shell_contains?(component, other, faces)
           end
         end
-        clusters = takeoff_shell_clusters(containment)
-        volume = clusters.sum do |indices|
-          nested = indices.count do |index|
-            components.each_index.any? do |other|
-              !indices.include?(other) && containment[index][other]
-            end
-          end
-          signed = if indices.length == 1
-                     components[indices.first][:signed]
-                   else
-                     indices.sum { |index| components[index][:signed] }
-                   end
-          (nested.even? ? 1.0 : -1.0) * (indices.length == 1 ? signed.abs : signed)
+        volume = components.each_with_index.sum do |component, index|
+          depth = containment[index].count { |contained| contained }
+          (depth.even? ? 1.0 : -1.0) * component[:volume]
         end
         volume.abs * factor * factor * factor
       end
 
-      # Group mutually contained components: each group represents one solid
-      # whose closed surface was split into disconnected parts at a shared
-      # opening, so their relative winding must be preserved in the fan sum.
-      def takeoff_shell_clusters(containment)
-        parent = Array.new(containment.length) { |index| index }
-        find = lambda do |index|
-          while parent[index] != index
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-          end
-          index
-        end
-        containment.each_with_index do |row, index|
-          row.each_with_index do |contained, other|
-            next unless contained && containment[other][index]
+      # Midpoints of every surface edge of a connected shell component. A ray
+      # cast from such a point tests whether the component's surface lies
+      # inside another closed shell, which differs from a centroid test when
+      # two shells share a centre (concentric cubes).
+      def takeoff_shell_edge_points(component, faces)
+        points = []
+        component[:indices].each do |index|
+          outer, inner_loops = faces[index]
+          ([outer] + inner_loops).each do |loop|
+            next if loop.nil? || loop.length < 3
 
-            first = find.call(index)
-            second = find.call(other)
-            parent[second] = first unless first == second
+            loop.each_with_index do |vertex, position|
+              other = loop[(position + 1) % loop.length]
+              point = Array(vertex)
+              neighbour = Array(other)
+              next unless point.length >= 3 && neighbour.length >= 3
+              next unless point.first.is_a?(Numeric) && neighbour.first.is_a?(Numeric)
+
+              points << (0..2).map { |axis| (point[axis].to_f + neighbour[axis].to_f) / 2.0 }
+            end
           end
         end
-        groups = Hash.new { |hash, key| hash[key] = [] }
-        containment.each_index { |index| groups[find.call(index)] << index }
-        groups.values
+        points
       end
 
-      # Point-in-shell test for nested closed components. The candidate's
-      # centroid is cast along an off-axis ray; an odd number of surface
-      # crossings means it sits inside the other shell and is therefore a void
-      # (or a solid inside a void) under the even-odd containment rule. The
-      # irrational direction avoids axis-aligned edges in axis-built models.
+      # Containment test for nested closed components. A candidate is inside
+      # another shell when any point of its own surface lies inside the other
+      # shell (odd crossing parity along an off-axis ray). A surface point is
+      # used instead of a centroid because two shells sharing the same centre
+      # make a centroid-based test report mutual containment. The irrational
+      # direction avoids axis-aligned edges in axis-built models.
       def takeoff_shell_contains?(component, other, faces)
-        vertices = {}
-        component[:indices].each do |index|
-          faces[index].each do |points|
-            Array(points).each do |vertex|
-              key = vertex.is_a?(Array) ? vertex : takeoff_point_key(vertex)
-              vertices[key] = Array(vertex)
-            end
-          end
-        end
-        origin = (0..2).map do |axis|
-          vertices.values.sum { |vertex| vertex[axis] } / vertices.length.to_f
-        end
+        points = takeoff_shell_edge_points(component, faces)
         direction = [1.0, 0.318_309_886_183_790_7, 0.577_215_664_901_532_9]
-        inside = false
-        other[:indices].each do |index|
+        points.any? do |origin|
           takeoff_check_deadline!
-          shell_outer, inner_loops = faces[index]
-          ([shell_outer] + inner_loops).each do |points|
-            next if points.length < 3
+          inside = false
+          other[:indices].each do |index|
+            shell_outer, inner_loops = faces[index]
+            ([shell_outer] + inner_loops).each do |loop|
+              next if loop.length < 3
 
-            (1...(points.length - 1)).each do |vertex|
-              triangle = [points[0], points[vertex], points[vertex + 1]]
-              inside = !inside if takeoff_ray_hits_triangle?(origin, direction, *triangle)
+              (1...(loop.length - 1)).each do |vertex|
+                triangle = [loop[0], loop[vertex], loop[vertex + 1]]
+                inside = !inside if takeoff_ray_hits_triangle?(origin, direction, *triangle)
+              end
             end
           end
+          inside
         end
-        inside
       end
 
       # Möller-Trumbore ray/triangle intersection. Inclusive barycentric bounds
