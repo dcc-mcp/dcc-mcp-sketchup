@@ -16,7 +16,7 @@ module DccMcp
       MAX_TAKEOFF_SHELL_FACES = 500
       MAX_TAKEOFF_OPENINGS = 200
       MAX_TAKEOFF_LOOP_VERTICES = 256
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v7'
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v8'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
 
       # One enumeration budget for an entire takeoff run. Every host item
@@ -60,12 +60,12 @@ module DccMcp
         'face_area' => 'true 3D effective face area: outer polygon minus qualifying openings, computed in cubic space by the Newell normal method, scaled by the accumulated instance/group transform and converted to area_unit',
         'face_count' => 'count of drawable faces in scope',
         'edge_length' => 'sum of edge.length (inches) scaled along its real 3D direction from Edge#start/#end (Vertex#position in hosts) through the accumulated transform, then converted to length_unit',
-        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls. Face orientation is first made consistent by traversing shared outer-loop edges: a face wound against its neighbours is reversed, and a shell whose orientation cannot be resolved is rejected instead of reporting a partial volume. Inner loops are oriented against their own face outer loop by Newell normal so winding direction does not change the result; a truncated shell or one with capped openings contributes no volume. The result is scaled by the accumulated transform and converted to volume_unit; open shells contribute zero',
+        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls. Inner loops are normalized against their own face outer loop before closure, adjacency and integration so winding direction does not change the result. Face orientation is made consistent across shared edges within each connected component; a shell whose orientation conflicts is rejected. Independent solids each contribute their absolute volume even when oppositely wound, while a genuinely nested cavity subtracts from its container; a truncated shell or one with capped openings contributes no volume. The result is scaled by the accumulated transform and converted to volume_unit; open shells contribute zero',
         'component_instances' => 'count of component instance leaves in scope',
         'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, unassigned when neither is set, and mixed when a row has both direct and inherited contributions; tag_sources and material_sources list every source seen',
         'instance_transform' => 'measurements use the full accumulated parent-to-entity 3x3 transform, including component instances and groups; lengths, areas and volumes use direction-specific scaling, and mirrored geometry counts positively',
         'openings' => 'inner loops whose area is at or above min_opening_area (in area_unit squared) are deducted from face area; opening loops are bounded while enumerating, and a face whose openings were capped contributes no area and its container no volume; through-holes in a closed shell are deducted by the signed-tetrahedron shell formula, which counts every loop of every face',
-        'traversal' => 'traversal stops at entity, depth, shell, loop, opening and row limits; the entity limit bounds actual enumeration of roots, children, placement instances and instance paths before the work is done, not just visited entities, and stop_reasons lists every limit actually hit; a truncated shell or one with unresolved face orientation contributes no volume; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
+        'traversal' => 'traversal stops at entity, depth, shell, loop, opening and row limits; the entity limit bounds actual enumeration of roots, children and placement instances before the work is done, not just visited entities, and each resolved instance path is paid once by its placement so occurrences near the cap are not discarded; stop_reasons lists every limit actually hit; a truncated shell or one with unresolved face orientation contributes no volume; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
         'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path; a definition child is resolved through every placing instance up to the model root, so nested instance transforms and tags are preserved; selecting a container and a descendant measures each full instance path once; otherwise the whole model root is traversed'
       }.freeze
       ADAPTER_VERSION = '0.3.4' # x-release-please-version
@@ -250,11 +250,12 @@ module DccMcp
         paths = []
         takeoff_bounded_enum(selection || model.entities, budget) do |item|
           takeoff_check_deadline!
-          takeoff_instance_paths(item, budget).each do |path|
-            break unless budget.consume
+          # Each root draws once from the shared budget; resolved instance
+          # paths are paid for by their placement expansions, so charging them
+          # here again nearly emptied the cap for heavily placed definitions.
+          next unless budget.consume
 
-            paths << path
-          end
+          takeoff_instance_paths(item, budget).each { |path| paths << path }
         end
         # An entity reached through its placing instance and the instance
         # itself resolve to the same path: dedup by full path key. Also drop a
@@ -915,6 +916,24 @@ module DccMcp
       def takeoff_shell_volume(faces, factor, stop_reasons)
         faces = faces.select { |outer, _inner| outer.length >= 3 }
         return nil if faces.empty?
+        # Orient every inner loop against its own face's outer loop once, up
+        # front. Adjacency, closure and the tetrahedron fan must all see the
+        # same winding: deriving closure from the host's raw loops while
+        # reversing inner loops only during integration let two inputs that
+        # describe the identical solid produce 12 in3 or 0 in3.
+        faces = faces.map do |outer, inner_loops|
+          normal = takeoff_loop_normal(outer)
+          [outer, inner_loops.map do |points|
+            next points if points.length < 3
+
+            inner_normal = takeoff_loop_normal(points)
+            aligned = (0..2).sum { |axis| normal[axis] * inner_normal[axis] } >= 0.0
+            # A shell's opening is bounded by an inner loop wound against its
+            # own face. Reversing a wrongly wound loop makes closure, adjacency
+            # and integration agree on one winding for the same geometry.
+            aligned ? points.reverse : points
+          end]
+        end
         return nil unless takeoff_closed_shell?(faces)
 
         # Adjacency across shared edges. On a consistently wound surface two
@@ -940,47 +959,54 @@ module DccMcp
           (second, second_forward) = owners[1]
           next if first == second
 
+          # A closed shell shares each edge with exactly two faces. In a
+          # consistently wound shell those two traverse the edge in opposite
+          # directions (one forward, one backward); equal directions means one
+          # face is wound against its neighbour and must be flipped.
           same_direction = first_forward == second_forward
           adjacency[first] << [second, same_direction]
           adjacency[second] << [first, same_direction]
         end
 
-        # Base fan per face with inner loops oriented against that face's outer
-        # loop. The sign applied below then enforces a consistent global
-        # orientation without changing the relative inner/outer relationship.
+        # Base fan per face: the sign volume of its outer polygon minus the
+        # sign volume of each opening, using the same normalized winding the
+        # adjacency walk above relies on. The per-component sign applied below
+        # then enforces a consistent global orientation.
         base = faces.each_with_index.map do |(outer, inner_loops), _index|
           takeoff_check_deadline!
           fan = takeoff_loop_volume(outer)
-          outer_normal = takeoff_loop_normal(outer)
           inner_loops.each do |points|
             next if points.length < 3
 
-            inner_fan = takeoff_loop_volume(points)
-            inner_normal = takeoff_loop_normal(points)
-            aligned = (0..2).sum { |axis| outer_normal[axis] * inner_normal[axis] } >= 0.0
-            fan += aligned ? -inner_fan : inner_fan
+            # Inner loops are now wound against the outer loop, so their
+            # signed fan subtracts the opening from the face's contribution.
+            fan += takeoff_loop_volume(points)
           end
           fan
         end
 
         # Propagate a consistent orientation across every connected component.
         # A face reached with two conflicting orientations is not orientable,
-        # so the volume is rejected. Keep each component's signed contribution:
-        # an outer solid and an opposing inner void (a through-hole whose
-        # annuli are split into separate disks) must retain their relative
-        # sign, so only the final total is made positive.
+        # so the volume is rejected. Each component gets its own sign from its
+        # signed fan sum: disjoint solids must both contribute positively even
+        # when one was supplied with every face reversed. Nested components are
+        # then signed by containment depth so a void subtracts from its solid.
         relative = Array.new(faces.length)
         visited = Array.new(faces.length, false)
-        volume = 0.0
+        components = []
         faces.each_index do |start|
           next if visited[start]
 
           visited[start] = true
           relative[start] = false
           queue = [start]
+          indices = []
+          signed = 0.0
           until queue.empty?
             index = queue.shift
-            volume += relative[index] ? -base[index] : base[index]
+            takeoff_check_deadline!
+            indices << index
+            signed += relative[index] ? -base[index] : base[index]
             adjacency[index].each do |(neighbour, same_direction)|
               expected = same_direction ? !relative[index] : relative[index]
               return nil if visited[neighbour] && relative[neighbour] != expected
@@ -991,8 +1017,126 @@ module DccMcp
               queue << neighbour
             end
           end
+          components << { indices: indices, volume: signed.abs, signed: signed }
+        end
+
+        # A genuine cavity is contained by its solid and subtracts; disjoint
+        # solids (even oppositely wound) each add positively. Two components
+        # that contain each other cannot be separate closed solids: they are
+        # one shell split at the opening disks of a through-hole, and their
+        # signed fans must be summed with their relative winding preserved.
+        containment = components.map do |component|
+          components.map do |other|
+            !other.equal?(component) && takeoff_shell_contains?(component, other, faces)
+          end
+        end
+        clusters = takeoff_shell_clusters(containment)
+        volume = clusters.sum do |indices|
+          nested = indices.count do |index|
+            components.each_index.any? do |other|
+              !indices.include?(other) && containment[index][other]
+            end
+          end
+          signed = if indices.length == 1
+                     components[indices.first][:signed]
+                   else
+                     indices.sum { |index| components[index][:signed] }
+                   end
+          (nested.even? ? 1.0 : -1.0) * (indices.length == 1 ? signed.abs : signed)
         end
         volume.abs * factor * factor * factor
+      end
+
+      # Group mutually contained components: each group represents one solid
+      # whose closed surface was split into disconnected parts at a shared
+      # opening, so their relative winding must be preserved in the fan sum.
+      def takeoff_shell_clusters(containment)
+        parent = Array.new(containment.length) { |index| index }
+        find = lambda do |index|
+          while parent[index] != index
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+          end
+          index
+        end
+        containment.each_with_index do |row, index|
+          row.each_with_index do |contained, other|
+            next unless contained && containment[other][index]
+
+            first = find.call(index)
+            second = find.call(other)
+            parent[second] = first unless first == second
+          end
+        end
+        groups = Hash.new { |hash, key| hash[key] = [] }
+        containment.each_index { |index| groups[find.call(index)] << index }
+        groups.values
+      end
+
+      # Point-in-shell test for nested closed components. The candidate's
+      # centroid is cast along an off-axis ray; an odd number of surface
+      # crossings means it sits inside the other shell and is therefore a void
+      # (or a solid inside a void) under the even-odd containment rule. The
+      # irrational direction avoids axis-aligned edges in axis-built models.
+      def takeoff_shell_contains?(component, other, faces)
+        vertices = {}
+        component[:indices].each do |index|
+          faces[index].each do |points|
+            Array(points).each do |vertex|
+              key = vertex.is_a?(Array) ? vertex : takeoff_point_key(vertex)
+              vertices[key] = Array(vertex)
+            end
+          end
+        end
+        origin = (0..2).map do |axis|
+          vertices.values.sum { |vertex| vertex[axis] } / vertices.length.to_f
+        end
+        direction = [1.0, 0.318_309_886_183_790_7, 0.577_215_664_901_532_9]
+        inside = false
+        other[:indices].each do |index|
+          takeoff_check_deadline!
+          shell_outer, inner_loops = faces[index]
+          ([shell_outer] + inner_loops).each do |points|
+            next if points.length < 3
+
+            (1...(points.length - 1)).each do |vertex|
+              triangle = [points[0], points[vertex], points[vertex + 1]]
+              inside = !inside if takeoff_ray_hits_triangle?(origin, direction, *triangle)
+            end
+          end
+        end
+        inside
+      end
+
+      # Möller-Trumbore ray/triangle intersection. Inclusive barycentric bounds
+      # mean a ray through a shared edge counts both adjacent triangles, so the
+      # crossing parity is preserved even for axis-built geometry.
+      def takeoff_ray_hits_triangle?(origin, direction, a, b, c)
+        edge1 = (0..2).map { |axis| b[axis] - a[axis] }
+        edge2 = (0..2).map { |axis| c[axis] - a[axis] }
+        h = (0..2).map do |axis|
+          next_axis = (axis + 1) % 3
+          previous_axis = (axis + 2) % 3
+          direction[next_axis] * edge2[previous_axis] - direction[previous_axis] * edge2[next_axis]
+        end
+        determinant = (0..2).sum { |axis| edge1[axis] * h[axis] }
+        return false if determinant.abs < 1e-12
+
+        inverse = 1.0 / determinant
+        displacement = (0..2).map { |axis| origin[axis] - a[axis] }
+        u = (0..2).sum { |axis| displacement[axis] * h[axis] } * inverse
+        return false if u < -1e-9 || u > 1.0 + 1e-9
+
+        q = (0..2).map do |axis|
+          next_axis = (axis + 1) % 3
+          previous_axis = (axis + 2) % 3
+          displacement[next_axis] * edge1[previous_axis] - displacement[previous_axis] * edge1[next_axis]
+        end
+        v = (0..2).sum { |axis| direction[axis] * q[axis] } * inverse
+        return false if v < -1e-9 || u + v > 1.0 + 1e-9
+
+        t = (0..2).sum { |axis| edge2[axis] * q[axis] } * inverse
+        t > 1e-9
       end
 
       def takeoff_loop_volume(points)

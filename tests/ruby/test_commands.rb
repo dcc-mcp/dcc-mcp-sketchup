@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v7', result['rule_version']
+    assert_equal 'quantity-takeoff-v8', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -1380,5 +1380,103 @@ class CommandsTest < Minitest::Test
     assert_equal true, result['truncated']
     assert_includes result['stop_reasons'], 'max_entities'
     assert_operator yielded, :<=, DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS + 1
+  end
+
+  # Seventh re-review: resolving a selected definition child through its
+  # placements must not charge the shared budget a second time for each
+  # already-paid path. With 499 placements every occurrence fits the cap and
+  # must be measured; the old double charge kept only one.
+  def test_quantity_takeoff_keeps_resolved_paths_near_budget_limit
+    leaf = FakeGroup.new
+    face = leaf.entities.add_drawable_face(square_points)
+    face.parent = leaf
+    model.register(face)
+    placements = 499
+    placements.times { model.entities.add_component_instance(leaf) }
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )
+    row = result['rows'].fetch(0)
+    assert_equal placements, row['face_count']
+    assert_in_delta placements, row['face_area'], 1e-9
+    assert_equal false, result['truncated']
+  end
+
+  # Seventh re-review: independent closed solids in the same group must add
+  # their volumes even when one is supplied with every face reversed. Taking
+  # the sign of the first face of each connected component made the two
+  # components cancel to ~0 in3.
+  def test_quantity_takeoff_adds_independent_reversed_shells
+    group = model.entities.add_group
+    points = [
+      [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+      [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    shifted = points.map { |point| Geom::Point3d.new(point.x + 5, point.y, point.z) }
+    cube = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+            [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| points[i] }) }
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| shifted[i] }.reverse) }
+
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 2.0, row['solid_volume'], 1e-9
+  end
+
+  # Seventh re-review: a genuine nested cavity must subtract from its solid,
+  # even though both shells are closed and independently oriented.
+  def test_quantity_takeoff_subtracts_nested_cavity_shell
+    group = model.entities.add_group
+    outer = (0..7).map do |index|
+      coords = case index
+               when 0 then [0, 0, 0]
+               when 1 then [4, 0, 0]
+               when 2 then [4, 4, 0]
+               when 3 then [0, 4, 0]
+               when 4 then [0, 0, 4]
+               when 5 then [4, 0, 4]
+               when 6 then [4, 4, 4]
+               else [0, 4, 4]
+               end
+      Geom::Point3d.new(*coords)
+    end
+    inner = outer.map { |point| Geom::Point3d.new(point.x * 0.5 + 1, point.y * 0.5 + 1, point.z * 0.5 + 1) }
+    cube = [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+            [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| outer[i] }) }
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| inner[i] }.reverse) }
+
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 56.0, row['solid_volume'], 1e-9
+  end
+
+  # Seventh re-review: the top cap's inner loop wound the same way as its
+  # outer loop describes the same through-hole solid as the reversed winding.
+  # Closure, adjacency and integration must share one normalized direction.
+  def test_quantity_takeoff_through_hole_ignores_top_loop_winding
+    group = model.entities.add_group
+    points = [
+      [0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0],
+      [0, 0, 1], [4, 0, 1], [4, 4, 1], [0, 4, 1],
+      [1, 1, 0], [3, 1, 0], [3, 3, 0], [1, 3, 0],
+      [1, 1, 1], [3, 1, 1], [3, 3, 1], [1, 3, 1]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    faces = [
+      [[0, 3, 2, 1], [[8, 9, 10, 11]]],
+      [[4, 5, 6, 7], [[12, 13, 14, 15]]],
+      [[0, 1, 5, 4], []], [[1, 2, 6, 5], []], [[2, 3, 7, 6], []], [[3, 0, 4, 7], []],
+      [[8, 12, 13, 9], []], [[9, 13, 14, 10], []],
+      [[10, 14, 15, 11], []], [[11, 15, 12, 8], []]
+    ]
+    faces.each do |outer, inners|
+      group.entities.add_drawable_face(
+        outer.map { |i| points[i] }, inner_loops: inners.map { |indices| indices.map { |i| points[i] } }
+      )
+    end
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    row = result['rows'].fetch(0)
+    assert_in_delta 12.0, row['solid_volume'], 1e-9
+    assert_equal false, result['truncated']
   end
 end
