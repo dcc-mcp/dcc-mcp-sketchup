@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v6', result['rule_version']
+    assert_equal 'quantity-takeoff-v7', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -1252,6 +1252,130 @@ class CommandsTest < Minitest::Test
     # traversal enumeration only, not the separate shell-face cap.
     result = @commands.execute(
       'model.quantity_takeoff', 'filters' => { 'tag' => ['NoSuchTag'] }
+    )
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_entities'
+    assert_operator yielded, :<=, DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS + 1
+  end
+
+  # Sixth re-review: a closed shell's signed volume must not depend on the
+  # winding of any single face. Reversing one face of a 1 in3 cube still yields
+  # 1 in3 after the orientation walk realigns it with its neighbours; a pure
+  # signed-fan sum would return about 0.333 in3.
+  def test_quantity_takeoff_volume_survives_a_reversed_face
+    group = model.entities.add_group
+    # Centred cube so every face's tetrahedron fan has a non-zero signed
+    # contribution: a single reversed face then drags a naive signed sum from
+    # 1 in3 to roughly 0.667 in3.
+    points = [
+      [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5],
+      [-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    faces = [
+      [0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+      [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]
+    ]
+    faces.each_with_index do |indices, index|
+      ordered = indices.map { |i| points[i] }
+      ordered = ordered.reverse if index.zero?
+      group.entities.add_drawable_face(ordered)
+    end
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    row = result['rows'].fetch(0)
+    assert_in_delta 1.0, row['solid_volume'], 1e-9
+    assert_equal false, result['truncated']
+  end
+
+  # Sixth re-review: a shell truncated at the face cap cannot be proven closed,
+  # so its prefix must not be reported as a complete solid volume even when
+  # those first faces happen to form a perfect cube.
+  def test_quantity_takeoff_truncated_shell_contributes_no_volume
+    group = model.entities.add_group
+    points = [
+      [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+      [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    cube = [
+      [0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+      [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]
+    ]
+    cube.each { |indices| group.entities.add_drawable_face(indices.map { |i| points[i] }) }
+    # Fill the remaining shell budget with edges (no loops, so they do not
+    # affect the volume), then add a face beyond the cap that shares cube edges
+    # and would make the whole shell non-manifold. The first capped prefix still
+    # looks like a perfect cube and must not be trusted as a complete solid.
+    (DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_SHELL_FACES - cube.length).times do
+      group.entities.add_drawable_edge(1.0)
+    end
+    group.entities.add_drawable_face([points[0], points[1], points[2]])
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    assert_includes result['stop_reasons'], 'max_shell_faces'
+    assert_equal 0.0, result['rows'].fetch(0)['solid_volume']
+  end
+
+  # Sixth re-review: opening loops must be bounded while enumerating, before
+  # their vertex coordinates are read. A face with more than the cap must be
+  # flagged max_openings and contribute neither area nor volume.
+  def test_quantity_takeoff_opening_enumeration_is_bounded
+    outer = [[0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0]].map do |coords|
+      Geom::Point3d.new(*coords)
+    end
+    oversized = (DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_OPENINGS + 5).times.map do |index|
+      offset = 0.01 * index
+      [
+        [offset, 1, 0], [offset + 0.005, 1, 0],
+        [offset + 0.005, 2, 0], [offset, 2, 0]
+      ].map { |coords| Geom::Point3d.new(*coords) }
+    end
+    face = model.entities.add_drawable_face(outer, inner_loops: oversized)
+
+    vertices_read = 0
+    loops = face.instance_variable_get(:@loops)
+    loops.each do |loop|
+      loop.instance_variable_get(:@vertices).each do |vertex|
+        vertex.define_singleton_method(:position) do
+          vertices_read += 1
+          instance_variable_get(:@position)
+        end
+      end
+    end
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    assert_includes result['stop_reasons'], 'max_openings'
+    assert_equal 0.0, result['rows'].fetch(0)['face_area']
+    assert_operator vertices_read, :<, oversized.length * 4
+  end
+
+  # Sixth re-review: definition.instances returns a full host array, so the
+  # placement enumeration must charge the shared budget per instance and stop
+  # pulling once spent. A selected definition child placed 2,000 times must
+  # enumerate at most the cap plus one sentinel, not copy all 2,000 placements.
+  def test_quantity_takeoff_placement_enumeration_is_bounded
+    leaf = FakeGroup.new
+    face = leaf.entities.add_drawable_face(square_points)
+    face.parent = leaf
+    model.register(face)
+    2000.times { model.entities.add_component_instance(leaf) }
+
+    placements = leaf.instance_variable_get(:@instances)
+    yielded = 0
+    leaf.define_singleton_method(:instances) do
+      collection = Object.new
+      collection.define_singleton_method(:each) do |&block|
+        placements.each do |placement|
+          yielded += 1
+          break if yielded > DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_IDS + 1
+
+          block.call(placement)
+        end
+      end
+      collection
+    end
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
     )
     assert_equal true, result['truncated']
     assert_includes result['stop_reasons'], 'max_entities'

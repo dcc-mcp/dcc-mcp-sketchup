@@ -16,7 +16,7 @@ module DccMcp
       MAX_TAKEOFF_SHELL_FACES = 500
       MAX_TAKEOFF_OPENINGS = 200
       MAX_TAKEOFF_LOOP_VERTICES = 256
-      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v6'
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v7'
       TAKEOFF_GROUP_KEYS = %w[tag material].freeze
 
       # One enumeration budget for an entire takeoff run. Every host item
@@ -60,12 +60,12 @@ module DccMcp
         'face_area' => 'true 3D effective face area: outer polygon minus qualifying openings, computed in cubic space by the Newell normal method, scaled by the accumulated instance/group transform and converted to area_unit',
         'face_count' => 'count of drawable faces in scope',
         'edge_length' => 'sum of edge.length (inches) scaled along its real 3D direction from Edge#start/#end (Vertex#position in hosts) through the accumulated transform, then converted to length_unit',
-        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls, with each inner loop oriented against its own face outer loop by Newell normal so winding direction does not change the result; then accumulated transform scale and converted to volume_unit; open shells contribute zero',
+        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls. Face orientation is first made consistent by traversing shared outer-loop edges: a face wound against its neighbours is reversed, and a shell whose orientation cannot be resolved is rejected instead of reporting a partial volume. Inner loops are oriented against their own face outer loop by Newell normal so winding direction does not change the result; a truncated shell or one with capped openings contributes no volume. The result is scaled by the accumulated transform and converted to volume_unit; open shells contribute zero',
         'component_instances' => 'count of component instance leaves in scope',
         'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, unassigned when neither is set, and mixed when a row has both direct and inherited contributions; tag_sources and material_sources list every source seen',
         'instance_transform' => 'measurements use the full accumulated parent-to-entity 3x3 transform, including component instances and groups; lengths, areas and volumes use direction-specific scaling, and mirrored geometry counts positively',
-        'openings' => 'inner loops whose area is at or above min_opening_area (in area_unit squared) are deducted from face area; through-holes in a closed shell are deducted by the signed-tetrahedron shell formula, which counts every loop of every face',
-        'traversal' => 'traversal stops at entity, depth, shell, loop and row limits; the entity limit bounds actual enumeration of roots, children and instance paths, not just visited entities, and stop_reasons lists every limit actually hit; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
+        'openings' => 'inner loops whose area is at or above min_opening_area (in area_unit squared) are deducted from face area; opening loops are bounded while enumerating, and a face whose openings were capped contributes no area and its container no volume; through-holes in a closed shell are deducted by the signed-tetrahedron shell formula, which counts every loop of every face',
+        'traversal' => 'traversal stops at entity, depth, shell, loop, opening and row limits; the entity limit bounds actual enumeration of roots, children, placement instances and instance paths before the work is done, not just visited entities, and stop_reasons lists every limit actually hit; a truncated shell or one with unresolved face orientation contributes no volume; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
         'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path; a definition child is resolved through every placing instance up to the model root, so nested instance transforms and tags are preserved; selecting a container and a descendant measures each full instance path once; otherwise the whole model root is traversed'
       }.freeze
       ADAPTER_VERSION = '0.3.4' # x-release-please-version
@@ -443,6 +443,11 @@ module DccMcp
         definition = path[index]
         placements = []
         takeoff_bounded_enum(definition.instances, budget) do |instance|
+          # Each placement is a host item drawn from the shared budget. Without
+          # consuming here, a definition with thousands of instances would be
+          # fully copied into `placements` before the cap is ever applied.
+          break unless budget.consume
+
           takeoff_check_deadline!
           placements << instance
         end
@@ -475,12 +480,11 @@ module DccMcp
           takeoff_entity_key(previous.definition) == takeoff_entity_key(path[index])
       end
 
-      # Enumerate a collection under the shared budget. Host items stop being
-      # pulled as soon as the budget is spent, so a deep tree of individually
-      # small collections cannot visit far more than the cap in total. When an
-      # item is refused, 'max_entities' is recorded at that point: either the
-      # block's consume call refuses it, or the exhausted check here stops the
-      # collection before yielding it.
+      # Enumerate a collection under the shared budget, stopping as soon as the
+      # budget is spent so a deep tree of individually small collections cannot
+      # visit far more items than the cap. Each call site charges its own items
+      # with budget.consume; this guard ensures no further host item is pulled
+      # after the cap is hit and records 'max_entities' at that point.
       def takeoff_bounded_enum(collection, budget)
         return unless collection.respond_to?(:each)
 
@@ -642,10 +646,10 @@ module DccMcp
         effective = takeoff_compose_matrix(matrix, entity)
         if entity.is_a?(Sketchup::Face)
           loops = takeoff_face_loops(entity, effective)
-          # A capped loop cannot be measured accurately. Mark the result as
-          # truncated and skip only the affected measure, so no shrunken area
-          # is silently reported as complete.
-          takeoff_stop(stop_reasons, 'max_loop_vertices') if loops[:capped]
+          # A capped loop or an unbounded set of openings cannot be measured
+          # accurately. Mark the result truncated and skip the affected area,
+          # so no shrunken number is silently reported as complete.
+          takeoff_stop(stop_reasons, loops[:capped_reason]) if loops[:capped]
           area_native = if loops[:capped]
                           0.0
                         elsif loops[:outer].empty?
@@ -681,7 +685,9 @@ module DccMcp
         return unless shell
 
         # Enumerate with a bound so an unbounded shell cannot be fully
-        # materialised before the face cap is applied.
+        # materialised before the face cap is applied. A shell that exceeds
+        # any limit cannot be proven complete, so its prefix is never treated
+        # as a closed solid: skip volume entirely while keeping other measures.
         faces = []
         shell_size = 0
         shell.each do |face|
@@ -689,15 +695,22 @@ module DccMcp
           faces << face if faces.length < MAX_TAKEOFF_SHELL_FACES
           break if shell_size > MAX_TAKEOFF_SHELL_FACES
         end
-        takeoff_stop(stop_reasons, 'max_shell_faces') if shell_size > faces.length
+        if shell_size > faces.length
+          takeoff_stop(stop_reasons, 'max_shell_faces')
+          return
+        end
         shell_capped = false
+        shell_cap_reason = nil
         transformed = faces.map do |face|
           loops = takeoff_face_loops(face, effective)
           shell_capped ||= loops[:capped]
+          shell_cap_reason ||= loops[:capped_reason]
           [loops[:outer], loops[:inner]]
         end
-        takeoff_stop(stop_reasons, 'max_loop_vertices') if shell_capped
-        return if shell_capped
+        if shell_capped
+          takeoff_stop(stop_reasons, shell_cap_reason || 'max_loop_vertices')
+          return
+        end
 
         volume = takeoff_shell_volume(transformed, factor, stop_reasons)
         return unless volume && volume > 0.0
@@ -887,11 +900,15 @@ module DccMcp
       end
 
       # Volume of a closed shell by the divergence theorem. Every loop of every
-      # face participates through its tetrahedron fan. A face's outer loop
-      # contributes in its own winding; an inner loop must be oriented against
-      # its face's outer loop, so compare their Newell normals and flip the
-      # inner fan when they point the same way. This makes the result correct
-      # whether the host winds openings with or against their face.
+      # face participates through its tetrahedron fan. The signed fan of a
+      # single face only has meaning relative to its neighbours: a shell whose
+      # faces are not consistently wound (for example one face reversed) makes
+      # their contributions cancel incorrectly. We therefore first derive a
+      # consistent orientation across every shared edge; if the host's winding
+      # cannot be resolved into one, volume is rejected instead of reported.
+      #
+      # Inner loops are oriented against their own face's outer loop by Newell
+      # normal, so a hole is subtracted regardless of how the host winds it.
       # A shell is closed when every undirected loop edge is shared by exactly
       # two faces. `faces` is [outer_points, inner_loops] pairs already mapped
       # into the scope's transformed coordinate space.
@@ -900,21 +917,80 @@ module DccMcp
         return nil if faces.empty?
         return nil unless takeoff_closed_shell?(faces)
 
-        volume = 0.0
-        faces.each do |outer, inner_loops|
+        # Adjacency across shared edges. On a consistently wound surface two
+        # neighbouring faces traverse their shared edge in opposite directions;
+        # when they traverse it the same way, one of them is reversed.
+        edge_owners = Hash.new { |hash, key| hash[key] = [] }
+        faces.each_with_index do |(outer, inner_loops), index|
+          ([outer] + inner_loops).each do |points|
+            next if points.length < 3
+
+            points.each_with_index do |point, vertex|
+              other = points[(vertex + 1) % points.length]
+              edge = [point, other].sort
+              edge_owners[edge] << [index, edge[0] == point]
+            end
+          end
+        end
+        adjacency = Array.new(faces.length) { [] }
+        edge_owners.each_value do |owners|
+          next unless owners.length == 2
+
+          (first, first_forward) = owners[0]
+          (second, second_forward) = owners[1]
+          next if first == second
+
+          same_direction = first_forward == second_forward
+          adjacency[first] << [second, same_direction]
+          adjacency[second] << [first, same_direction]
+        end
+
+        # Base fan per face with inner loops oriented against that face's outer
+        # loop. The sign applied below then enforces a consistent global
+        # orientation without changing the relative inner/outer relationship.
+        base = faces.each_with_index.map do |(outer, inner_loops), _index|
           takeoff_check_deadline!
-          outer_fan = takeoff_loop_volume(outer)
+          fan = takeoff_loop_volume(outer)
           outer_normal = takeoff_loop_normal(outer)
-          contribution = outer_fan
           inner_loops.each do |points|
             next if points.length < 3
 
             inner_fan = takeoff_loop_volume(points)
             inner_normal = takeoff_loop_normal(points)
             aligned = (0..2).sum { |axis| outer_normal[axis] * inner_normal[axis] } >= 0.0
-            contribution += aligned ? -inner_fan : inner_fan
+            fan += aligned ? -inner_fan : inner_fan
           end
-          volume += contribution
+          fan
+        end
+
+        # Propagate a consistent orientation across every connected component.
+        # A face reached with two conflicting orientations is not orientable,
+        # so the volume is rejected. Keep each component's signed contribution:
+        # an outer solid and an opposing inner void (a through-hole whose
+        # annuli are split into separate disks) must retain their relative
+        # sign, so only the final total is made positive.
+        relative = Array.new(faces.length)
+        visited = Array.new(faces.length, false)
+        volume = 0.0
+        faces.each_index do |start|
+          next if visited[start]
+
+          visited[start] = true
+          relative[start] = false
+          queue = [start]
+          until queue.empty?
+            index = queue.shift
+            volume += relative[index] ? -base[index] : base[index]
+            adjacency[index].each do |(neighbour, same_direction)|
+              expected = same_direction ? !relative[index] : relative[index]
+              return nil if visited[neighbour] && relative[neighbour] != expected
+              next if visited[neighbour]
+
+              visited[neighbour] = true
+              relative[neighbour] = expected
+              queue << neighbour
+            end
+          end
         end
         volume.abs * factor * factor * factor
       end
@@ -959,37 +1035,50 @@ module DccMcp
 
       # Return transformed loop points as arrays. Face#loops does not guarantee
       # that the outer loop comes first, so identify it by outer_loop or
-      # Loop#outer? and treat the rest as openings.
+      # Loop#outer? and treat the rest as openings. The number of opening loops
+      # read is bounded while enumerating, before any vertex coordinates are
+      # fetched: a face with more openings than the cap is flagged capped and
+      # contributes neither area nor volume, instead of silently measuring a
+      # prefix after walking every vertex of the full set.
       def takeoff_face_loops(face, matrix)
+        outer = face.respond_to?(:outer_loop) ? face.outer_loop : nil
+        # Iterate the host loop collection directly with an early break rather
+        # than materialising all of its loops up front. The outer loop is
+        # identified by identity against Face#outer_loop; for hosts without
+        # that method it is the first loop reporting outer?.
         loops = if face.respond_to?(:loops)
-                  face.loops.to_a
+                  face.loops
                 else
-                  [
-                    (face.outer_loop if face.respond_to?(:outer_loop)),
-                    *Array(face.respond_to?(:inner_loops) ? face.inner_loops : nil)
-                  ].compact
-                end
-        outer = if face.respond_to?(:outer_loop)
-                  face.outer_loop
-                else
-                  loops.find { |loop| loop.respond_to?(:outer?) && loop.outer? }
+                  [outer, *Array(face.respond_to?(:inner_loops) ? face.inner_loops : nil)].compact
                 end
         capped = false
+        capped_reason = nil
         outer_points = []
         inner_points = []
+        openings_read = 0
         loops.each do |loop|
+          is_outer = loop.equal?(outer) ||
+                     (outer.nil? && loop.respond_to?(:outer?) && loop.outer?)
+          # Once the opening cap is reached, stop pulling loops entirely: no
+          # further loop object is yielded and no further vertex is read. The
+          # outer loop is never skipped, even if it appears last.
+          if openings_read >= MAX_TAKEOFF_OPENINGS && !is_outer
+            capped = true
+            capped_reason ||= 'max_openings'
+            break
+          end
           points, loop_capped = takeoff_loop_points(loop)
           capped ||= loop_capped
+          capped_reason ||= 'max_loop_vertices' if loop_capped
           transformed = points.map { |point| takeoff_apply_matrix(matrix, point) }
-          next if transformed.length < 3
-
-          if loop.equal?(outer)
+          if !is_outer
+            openings_read += 1
+            inner_points << transformed if transformed.length >= 3
+          elsif transformed.length >= 3
             outer_points = transformed
-          else
-            inner_points << transformed
           end
         end
-        { outer: outer_points, inner: inner_points, capped: capped }
+        { outer: outer_points, inner: inner_points, capped: capped, capped_reason: capped_reason }
       end
 
       # Return transformed loop points as arrays, capped while enumerating so
