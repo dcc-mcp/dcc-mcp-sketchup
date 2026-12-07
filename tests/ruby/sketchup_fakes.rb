@@ -184,9 +184,22 @@ module Sketchup
   class Edge
     attr_accessor :layer, :material, :parent
 
-    def initialize(length)
+    def initialize(length, start: nil, end_point: nil)
       @length = length
+      @start_point = start
+      @end_point = end_point || (start && Geom::Point3d.new(start.x + length, start.y, start.z))
       @layer = FakeLayer.new
+    end
+
+    # Optional endpoints let a fixture model a real directed edge so the
+    # takeoff can apply direction-specific non-uniform scaling. Edges created
+    # without endpoints still answer length and omit these reads.
+    def start
+      @start_point
+    end
+
+    def end
+      @end_point
     end
 
     def length
@@ -386,8 +399,8 @@ class FakeGroupEntities
     face
   end
 
-  def add_drawable_edge(length, layer: nil, material: nil)
-    edge = Sketchup::Edge.new(length)
+  def add_drawable_edge(length, layer: nil, material: nil, start: nil, end_point: nil)
+    edge = Sketchup::Edge.new(length, start: start, end_point: end_point)
     edge.layer = layer || FakeLayer.new
     edge.material = material
     edge.parent = @group if @group

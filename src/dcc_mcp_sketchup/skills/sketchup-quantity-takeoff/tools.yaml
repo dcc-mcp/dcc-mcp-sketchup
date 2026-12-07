@@ -14,6 +14,7 @@ tools:
           description: Persistent IDs to traverse instead of the whole model root.
           minItems: 1
           maxItems: 500
+          uniqueItems: true
           items: {type: integer, minimum: 1}
         group_by:
           type: string
@@ -41,6 +42,7 @@ tools:
         filters:
           type: object
           description: Narrow contributions by inherited tag and/or material names.
+          minProperties: 1
           maxProperties: 2
           properties:
             tag:

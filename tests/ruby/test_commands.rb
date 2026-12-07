@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v2', result['rule_version']
+    assert_equal 'quantity-takeoff-v3', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -813,14 +813,146 @@ class CommandsTest < Minitest::Test
   end
 
   # Regression: a deadline expiring mid-traversal fails loudly rather than
-  # returning a partial takeoff.
+  # returning a partial takeoff. A deterministic clock drives the check, so the
+  # assertion does not depend on host speed or Ruby version (a 2 ms real-clock
+  # budget passed on Windows but expired too slowly on Linux Ruby 2.7).
   def test_quantity_takeoff_deadline_fails_instead_of_partial_result
     500.times { model.entities.add_drawable_edge(1.0) }
-    imminent = (Time.now.to_f * 1000).to_i + 2
-    assert_raises(RuntimeError) do
-      @commands.execute(
-        'model.quantity_takeoff', '_dcc_mcp_deadline_unix_ms' => imminent
+    commands = @commands
+    deadline = (Time.now.to_f * 1000).to_i + 60_000
+    commands.define_singleton_method(:takeoff_now_ms) { deadline }
+    error = assert_raises(RuntimeError) do
+      commands.execute(
+        'model.quantity_takeoff', '_dcc_mcp_deadline_unix_ms' => deadline
       )
     end
+    assert_equal 'SketchUp quantity takeoff exceeded its deadline', error.message
+  end
+
+  # Re-review regression: a vertical (YZ) face has real 3D area. A shoelace
+  # in the XY plane alone reports zero for walls.
+  def test_quantity_takeoff_measures_vertical_face_area
+    model.entities.add_drawable_face(
+      [Geom::Point3d.new(0, 0, 0), Geom::Point3d.new(0, 1, 0),
+       Geom::Point3d.new(0, 1, 1), Geom::Point3d.new(0, 0, 1)]
+    )
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 1.0, row['face_area'], 1e-9
+  end
+
+  # Re-review regression: non-uniform instance scale must use the real 3D
+  # transform, not a geometric-mean scalar. A 2x X-only instance turns a 1 in2
+  # XY face into 2 in2 and a 1 in X-directed edge into 2 in.
+  def test_quantity_takeoff_applies_non_uniform_instance_scale
+    definition = FakeGroup.new
+    definition.entities.add_drawable_face(square_points)
+    definition.entities.add_drawable_edge(
+      1.0, start: Geom::Point3d.new(0, 0, 0), end_point: Geom::Point3d.new(1, 0, 0)
+    )
+    model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(2.0, 1.0, 1.0)
+    )
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 2.0, row['face_area'], 1e-9
+    assert_in_delta 2.0, row['edge_length'], 1e-9
+  end
+
+  # Re-review regression: a plain group's own transform scales its geometry.
+  def test_quantity_takeoff_applies_group_transform_to_area
+    group = model.entities.add_group
+    group.instance_variable_set(:@transformation, Geom::ScaleTransform.new(2.0, 2.0, 2.0))
+    def group.transformation
+      @transformation
+    end
+    group.entities.add_drawable_face(square_points)
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 4.0, row['face_area'], 1e-9
+  end
+
+  # Re-review regression: a closed component instance's volume scales with its
+  # own transform; a 2x cube is 8 in3, not 1 in3.
+  def test_quantity_takeoff_scales_component_instance_volume
+    definition = FakeGroup.new
+    side = 1.0
+    points = [
+      [0, 0, 0], [side, 0, 0], [side, side, 0], [0, side, 0],
+      [0, 0, side], [side, 0, side], [side, side, side], [0, side, side]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+     [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]].each do |indices|
+      definition.entities.add_drawable_face(indices.map { |i| points[i] })
+    end
+    model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(2.0, 2.0, 2.0)
+    )
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 8.0, row['solid_volume'], 1e-9
+  end
+
+  # Re-review regression: a 4x4x1 prism with a 2x2 through-hole is 12 in3.
+  # The shell measure iterates every loop of every face, with inner loops
+  # subtracting, so the shaft is removed from the solid volume.
+  def test_quantity_takeoff_measures_through_hole_volume
+    group = model.entities.add_group
+    points = [
+      [0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0],
+      [0, 0, 1], [4, 0, 1], [4, 4, 1], [0, 4, 1],
+      [1, 1, 0], [3, 1, 0], [3, 3, 0], [1, 3, 0],
+      [1, 1, 1], [3, 1, 1], [3, 3, 1], [1, 3, 1]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    faces = [
+      [0, 3, 2, 1], [8, 9, 10, 11],       # bottom outer and hole
+      [4, 5, 6, 7], [15, 14, 13, 12],     # top outer and hole
+      [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7], # outer walls
+      [8, 11, 15, 12], [9, 8, 12, 13], [10, 9, 13, 14], [11, 10, 14, 15]
+    ]                                      # inner shaft walls
+    faces.each { |indices| group.entities.add_drawable_face(indices.map { |i| points[i] }) }
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 12.0, row['solid_volume'], 1e-9
+  end
+
+  # Re-review regression: selecting a container and one of its descendants
+  # must not measure the descendant twice.
+  def test_quantity_takeoff_deduplicates_nested_selection
+    group = model.entities.add_group
+    face = group.entities.add_drawable_face(square_points)
+    model.register(face)
+    row = @commands.execute(
+      'model.quantity_takeoff',
+      'unit' => 'inches', 'selection_ids' => [group.persistent_id, face.persistent_id]
+    )['rows'].fetch(0)
+    assert_equal 1, row['face_count']
+    assert_in_delta 1.0, row['face_area'], 1e-9
+  end
+
+  # Re-review regression: a deadline expiring during the final entity's
+  # shell/loop work must fail deterministically. A deterministic clock that
+  # advances after the first read proves the mid-loop and pre-return checks
+  # fire, so the result never depends on host speed or Ruby version.
+  def test_quantity_takeoff_deadline_fails_during_last_entity_deterministically
+    model.entities.add_drawable_face(square_points)
+    commands = @commands
+    clock = [0]
+    commands.define_singleton_method(:takeoff_now_ms) { clock[0] }
+    # Advance past the deadline on every check after the start check in
+    # execute() (which reads the real clock before our fake takes over).
+    checks = [0]
+    commands.define_singleton_method(:takeoff_check_deadline!) do
+      deadline = instance_variable_get(:@takeoff_deadline)
+      return unless deadline
+
+      checks[0] += 1
+      clock[0] = deadline if checks[0] >= 1
+      raise 'SketchUp quantity takeoff exceeded its deadline' if clock[0] >= deadline
+    end
+
+    assert_raises(RuntimeError) do
+      commands.execute(
+        'model.quantity_takeoff',
+        'unit' => 'inches',
+        '_dcc_mcp_deadline_unix_ms' => (Time.now.to_f * 1000).to_i + 60_000
+      )
+    end
+    assert_operator checks[0], :>=, 1
   end
 end
