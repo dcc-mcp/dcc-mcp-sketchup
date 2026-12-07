@@ -585,7 +585,7 @@ class CommandsTest < Minitest::Test
 
     result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
 
-    assert_equal 'quantity-takeoff-v3', result['rule_version']
+    assert_equal 'quantity-takeoff-v4', result['rule_version']
     assert_equal 'm2', result['area_unit']
     assert_equal 'm3', result['volume_unit']
     assert_equal 'm', result['length_unit']
@@ -954,5 +954,151 @@ class CommandsTest < Minitest::Test
       )
     end
     assert_operator checks[0], :>=, 1
+  end
+
+  # --- host-contract regressions -----------------------------------------
+
+  # Host-shaped Edge#start/#end return a Sketchup::Vertex whose coordinates
+  # live on #position. An X-only scale must leave a Y-directed edge at 1 in.
+  def test_quantity_takeoff_vertex_endpoints_use_unscaled_axis
+    definition = FakeGroup.new
+    edge = definition.entities.add_drawable_edge(
+      1.0, start: Geom::Point3d.new(0, 0, 0), end_point: Geom::Point3d.new(0, 1, 0)
+    )
+    edge.define_singleton_method(:start) { Sketchup::Vertex.new(Geom::Point3d.new(0, 0, 0)) }
+    edge.define_singleton_method(:end) { Sketchup::Vertex.new(Geom::Point3d.new(0, 1, 0)) }
+    model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(2.0, 1.0, 1.0)
+    )
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 1.0, row['edge_length'], 1e-9
+  end
+
+  # Selecting a leaf by persistent id inside a component definition must
+  # resolve through the placing instance: 2x scale -> 4 in2 and the Walls tag.
+  def test_quantity_takeoff_definition_child_keeps_instance_scale_and_tag
+    square = [
+      Geom::Point3d.new(0, 0, 0), Geom::Point3d.new(1, 0, 0),
+      Geom::Point3d.new(1, 1, 0), Geom::Point3d.new(0, 1, 0)
+    ]
+    definition = FakeGroup.new
+    definition.layer = Sketchup::Layer.new('Walls')
+    face = definition.entities.add_drawable_face(square)
+    face.parent = definition
+    model.register(face)
+    instance = model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(2.0, 2.0, 1.0)
+    )
+    model.register(instance)
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )
+    row = result['rows'].fetch(0)
+    assert_in_delta 4.0, row['face_area'], 1e-9
+    assert_equal 'Walls', row['tag']
+
+    both = @commands.execute(
+      'model.quantity_takeoff',
+      'unit' => 'inches', 'selection_ids' => [instance.persistent_id, face.persistent_id]
+    )['rows'].fetch(0)
+    assert_equal 1, both['face_count']
+    assert_in_delta 4.0, both['face_area'], 1e-9
+  end
+
+  # Inner-loop winding must not affect a closed shell's volume: 4x4x1 prism
+  # with a 2x2 through-hole is 12 in3 whether openings wind with or against
+  # their face's outer loop.
+  def test_quantity_takeoff_through_hole_volume_needs_no_winding_assumption
+    group = model.entities.add_group
+    points = [
+      [0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0],
+      [0, 0, 1], [4, 0, 1], [4, 4, 1], [0, 4, 1],
+      [1, 1, 0], [3, 1, 0], [3, 3, 0], [1, 3, 0],
+      [1, 1, 1], [3, 1, 1], [3, 3, 1], [1, 3, 1]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    faces = [
+      [[0, 3, 2, 1], [[8, 9, 10, 11]]],
+      [[4, 5, 6, 7], [[12, 15, 14, 13]]],
+      [[0, 1, 5, 4], []], [[1, 2, 6, 5], []], [[2, 3, 7, 6], []], [[3, 0, 4, 7], []],
+      [[8, 12, 13, 9], []], [[9, 13, 14, 10], []],
+      [[10, 14, 15, 11], []], [[11, 15, 12, 8], []]
+    ]
+    faces.each do |outer, inners|
+      group.entities.add_drawable_face(
+        outer.map { |i| points[i] }, inner_loops: inners.map { |indices| indices.map { |i| points[i] } }
+      )
+    end
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 12.0, row['solid_volume'], 1e-9
+  end
+
+  # A loop above the vertex budget must not be silently approximated. The
+  # result is flagged truncated and cannot be mistaken for a complete area.
+  def test_quantity_takeoff_oversized_loop_is_flagged_truncated
+    count = 300
+    polygon = (0...count).map do |index|
+      angle = 2 * Math::PI * index / count
+      Geom::Point3d.new(Math.cos(angle), Math.sin(angle), 0)
+    end
+    model.entities.add_drawable_face(polygon)
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_loop_vertices'
+    assert_equal 0.0, result['rows'].fetch(0)['face_area']
+  end
+
+  # Face#loops does not guarantee the outer loop is first. Reversed order must
+  # still subtract the opening from face area.
+  def test_quantity_takeoff_reordered_loops_still_deduct_openings
+    face = model.entities.add_drawable_face(
+      [
+        Geom::Point3d.new(0, 0, 0), Geom::Point3d.new(4, 0, 0),
+        Geom::Point3d.new(4, 4, 0), Geom::Point3d.new(0, 4, 0)
+      ],
+      inner_loops: [[
+        Geom::Point3d.new(1, 1, 0), Geom::Point3d.new(3, 1, 0),
+        Geom::Point3d.new(3, 3, 0), Geom::Point3d.new(1, 3, 0)
+      ]]
+    )
+    face.define_singleton_method(:loops) { [@loops.last, @loops.first] }
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_in_delta 12.0, row['face_area'], 1e-9
+  end
+
+  # A row whose contributor list is capped must be marked so a caller does not
+  # read a short list as the complete set of contributors.
+  def test_quantity_takeoff_flags_capped_contributors
+    group = model.entities.add_group
+    30.times { group.entities.add_drawable_edge(1.0) }
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    assert_equal DccMcp::SketchupAdapter::Commands::MAX_TAKEOFF_CONTRIBUTORS,
+                 row['contributors'].length
+    assert_equal true, row['contributors_truncated']
+  end
+
+  # A component instance contributes both an instance count and a closed-shell
+  # volume. Its persistent id must appear once in the contributor summary, and
+  # the row entity count must match the distinct contributors.
+  def test_quantity_takeoff_closed_component_counts_entity_once
+    side = 1.0
+    points = [
+      [0, 0, 0], [side, 0, 0], [side, side, 0], [0, side, 0],
+      [0, 0, side], [side, 0, side], [side, side, side], [0, side, side]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    definition = FakeGroup.new
+    [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+     [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]].each do |indices|
+      definition.entities.add_drawable_face(indices.map { |i| points[i] })
+    end
+    instance = model.entities.add_component_instance(
+      definition, transformation: Geom::ScaleTransform.new(2.0, 2.0, 2.0)
+    )
+    row = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')['rows'].fetch(0)
+    contributors = row['contributors'].map { |item| item['persistent_id'] }
+    assert_equal contributors.length, contributors.uniq.length
+    assert_equal 1, contributors.count(instance.persistent_id)
+    assert_equal contributors.length, row['entity_count']
+    assert_in_delta 8.0, row['solid_volume'], 1e-9
   end
 end

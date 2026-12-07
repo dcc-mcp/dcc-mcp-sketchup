@@ -85,6 +85,15 @@ module Sketchup
       @transformation = transformation
       @layer = FakeLayer.new
       @material = nil
+      # Register this instance on its definition so a definition child can be
+      # resolved back to the placing instance, like the host's definition path.
+      definition.instances << self if definition.respond_to?(:instances)
+    end
+
+    # Mirrors SketchUp's ComponentInstance#entities (the definition's entities,
+    # reachable through the instance so callers can resolve a path inward).
+    def entities
+      definition&.entities
     end
 
     def persistent_id
@@ -379,6 +388,10 @@ class FakeGroupEntities
     @values.length
   end
 
+  def each(&block)
+    @values.each(&block)
+  end
+
   def to_a
     @values.dup
   end
@@ -411,6 +424,9 @@ class FakeGroupEntities
   def add_component_instance(definition, transformation: nil)
     instance = Sketchup::ComponentInstance.new(definition, transformation: transformation)
     @values << instance
+    # Register definition members so they can be resolved by persistent_id as
+    # explicit selections, like a host entity picked inside a component.
+    definition&.entities&.to_a&.each { |member| @model.register(member) }
     instance
   end
 
@@ -432,10 +448,11 @@ end
 
 class FakeGroup
   attr_accessor :name, :material, :back_material, :layer, :parent
-  attr_reader :entities
+  attr_reader :entities, :instances
 
   def initialize(members = [])
     @entities = FakeGroupEntities.new(self)
+    @instances = []
     members.each { |member| @entities << member }
     @bounds = FakeBounds.new(0, 0, 0)
     @name = ''
