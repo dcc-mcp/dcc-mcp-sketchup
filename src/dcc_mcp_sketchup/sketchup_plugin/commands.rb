@@ -9,6 +9,25 @@ module DccMcp
       MAX_LIST_ITEMS = 500
       MAX_OPTION_KEYS = 64
       MAX_PROBE_SYMBOLS = 128
+      MAX_TAKEOFF_IDS = 500
+      MAX_TAKEOFF_GROUPS = 200
+      MAX_TAKEOFF_CONTRIBUTORS = 20
+      MAX_TAKEOFF_DEPTH = 64
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v1'
+      TAKEOFF_GROUP_KEYS = %w[tag material].freeze
+      TAKEOFF_UNIT_SYMBOLS = {
+        'inches' => 'in', 'feet' => 'ft', 'millimeters' => 'mm',
+        'centimeters' => 'cm', 'meters' => 'm'
+      }.freeze
+      TAKEOFF_CALCULATION = {
+        'face_area' => 'sum of face.area (square inches) converted to area_unit',
+        'face_count' => 'count of drawable faces in scope',
+        'edge_length' => 'sum of edge.length (inches) converted to length_unit',
+        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) converted to volume_unit; open shells contribute zero',
+        'component_instances' => 'count of component instance leaves in scope',
+        'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, and unassigned when neither is set',
+        'scope' => 'selection_ids limits traversal to the given entities, otherwise the whole model root is traversed'
+      }.freeze
       ADAPTER_VERSION = '0.3.4' # x-release-please-version
       OPTION_KEY_PATTERN = /\A[a-z][a-z0-9_]{0,63}\z/.freeze
       PROBE_ENTRY_PATTERN = /\A[A-Z][A-Za-z0-9]*(?:::[A-Z][A-Za-z0-9]*)*[#.][A-Za-z_][A-Za-z0-9_]*[?!=]?\z/.freeze
@@ -28,6 +47,7 @@ module DccMcp
           'diagnostics.api_probe' => method(:api_probe),
           'model.inspect' => method(:inspect_model),
           'model.list_entities' => method(:list_entities),
+          'model.quantity_takeoff' => method(:quantity_takeoff),
           'model.save' => method(:save_model),
           'model.save_copy' => method(:save_copy),
           'model.validate' => method(:validate_model),
@@ -139,6 +159,322 @@ module DccMcp
           'truncated' => values.length > limit,
           'scope' => 'root'
         }
+      end
+
+      # Read-only quantity takeoff. Walks the selected scope once and groups
+      # each drawable (face or edge) by the tag and material it inherits from
+      # itself or its nearest container ancestor. Nothing is written and no
+      # operation is opened, so repeated calls on an unchanged model return the
+      # same numbers.
+      #
+      # Counting rules are versioned in TAKEOFF_RULE_VERSION and echoed in every
+      # result together with the formulas, so a caller can trace a row back to
+      # the exact rule that produced it.
+      def quantity_takeoff(params)
+        require_keys(params, %w[selection_ids group_by unit min_area filters])
+        selection = takeoff_scope(params)
+        group_by = takeoff_group_by(params)
+        unit = unit_name(params.fetch('unit', 'meters'))
+        min_area = params.key?('min_area') ? number(params['min_area'], 'min_area', 0.0) : 0.0
+        filters = takeoff_filters(params['filters'])
+
+        rows_by_key = {}
+        visited = 0
+        truncated = false
+        roots = selection || model.entities.to_a
+        # An explicit stack keeps deep hierarchies off the Ruby call stack.
+        # Each frame carries the tag/material inherited from its parent.
+        stack = roots.map { |item| [item, nil, nil, 0] }.reverse
+        until stack.empty?
+          item, tag, material, depth = stack.pop
+          next unless item.respond_to?(:valid?) && item.valid?
+          if visited >= MAX_TAKEOFF_IDS
+            truncated = true
+            break
+          end
+          visited += 1
+
+          own_tag = takeoff_tag(item)
+          own_material = takeoff_material(item)
+          tag_source = if own_tag
+                         'direct'
+                       elsif tag
+                         'inherited'
+                       else
+                         'unassigned'
+                       end
+          material_source = if own_material
+                              'direct'
+                            elsif material
+                              'inherited'
+                            else
+                              'unassigned'
+                            end
+          tag = own_tag || tag
+          material = own_material || material
+          if !filters || takeoff_matches_filter?(tag, material, filters)
+            takeoff_contribute(
+              rows_by_key, item, tag, material, tag_source, material_source,
+              group_by, unit, min_area
+            )
+          end
+
+          next unless depth < MAX_TAKEOFF_DEPTH
+          children = takeoff_children(item)
+          next if children.nil?
+          children = children.to_a
+          if visited + children.length > MAX_TAKEOFF_IDS
+            truncated = true
+            children = children.first([MAX_TAKEOFF_IDS - visited, 0].max)
+          end
+          children.reverse_each { |child| stack << [child, tag, material, depth + 1] }
+        end
+
+        rows = rows_by_key.values.sort_by { |row| [row['tag'].to_s, row['material'].to_s] }
+        row_truncated = rows.length > MAX_TAKEOFF_GROUPS
+        rows = rows.first(MAX_TAKEOFF_GROUPS)
+        symbol = TAKEOFF_UNIT_SYMBOLS.fetch(unit)
+        {
+          'rule_version' => TAKEOFF_RULE_VERSION,
+          'unit' => unit,
+          'area_unit' => "#{symbol}2",
+          'volume_unit' => "#{symbol}3",
+          'length_unit' => symbol,
+          'angle_unit' => 'degrees',
+          'group_by' => group_by,
+          'scope' => selection ? 'selection' : 'model',
+          'rows' => rows,
+          'row_count' => rows.length,
+          'entity_count' => visited,
+          'truncated' => truncated || row_truncated,
+          'calculation' => TAKEOFF_CALCULATION,
+          'limits' => {
+            'max_entities' => MAX_TAKEOFF_IDS,
+            'max_rows' => MAX_TAKEOFF_GROUPS,
+            'max_contributors' => MAX_TAKEOFF_CONTRIBUTORS
+          }
+        }
+      end
+
+      def takeoff_scope(params)
+        return nil unless params.key?('selection_ids') && !params['selection_ids'].nil?
+
+        values = params['selection_ids']
+        raise ArgumentError, 'selection_ids must be an array' unless values.is_a?(Array)
+        unless values.length.between?(1, MAX_TAKEOFF_IDS)
+          raise ArgumentError, "selection_ids must contain 1 to #{MAX_TAKEOFF_IDS} values"
+        end
+
+        entities(values)
+      end
+
+      # Optional narrowing by tag/material name. A filter is an object with
+      # `tag` and/or `material` arrays; a contribution is kept when at least
+      # one requested tag (if any) and one requested material (if any) match.
+      # Filtering narrows only contributions, not traversal, so descendants of
+      # a filtered container are still visited.
+      def takeoff_filters(value)
+        return nil if value.nil?
+
+        raise ArgumentError, 'filters must be an object' unless value.is_a?(Hash)
+        tags = takeoff_filter_names(value['tag'], 'filters.tag')
+        materials = takeoff_filter_names(value['material'], 'filters.material')
+        raise ArgumentError, 'filters must contain tag or material' if tags.nil? && materials.nil?
+
+        { 'tag' => tags, 'material' => materials }
+      end
+
+      def takeoff_filter_names(value, name)
+        return nil if value.nil?
+        raise ArgumentError, "#{name} must be an array" unless value.is_a?(Array)
+        unless value.length.between?(1, MAX_TAKEOFF_IDS)
+          raise ArgumentError, "#{name} must contain 1 to #{MAX_TAKEOFF_IDS} values"
+        end
+        value.each { |item| non_empty_string(item, name) }
+      end
+
+      def takeoff_matches_filter?(tag, material, filters)
+        if filters['tag'] && !filters['tag'].include?(tag)
+          return false
+        end
+        if filters['material'] && !filters['material'].include?(material)
+          return false
+        end
+        true
+      end
+
+      def takeoff_group_by(params)
+        value = params.fetch('group_by', 'tag')
+        case value
+        when 'tag' then ['tag']
+        when 'material' then ['material']
+        when 'tag+material' then TAKEOFF_GROUP_KEYS
+        else raise ArgumentError, 'group_by must be tag, material, or tag+material'
+        end
+      end
+
+      def takeoff_tag(entity)
+        return nil unless entity.respond_to?(:layer) && entity.layer
+
+        name = entity.layer.name.to_s
+        name.empty? ? nil : name
+      end
+
+      def takeoff_material(entity)
+        return nil unless entity.respond_to?(:material)
+
+        material = entity.material
+        return nil unless material
+
+        name = (material.respond_to?(:display_name) ? material.display_name : material.name).to_s
+        name.empty? ? nil : name
+      end
+
+      # Faces and edges are measured directly. A group/component container is
+      # measured through its closed shell (signed-tetrahedron volume); its inner
+      # faces and edges are still visited by the traversal for area/length so
+      # every drawable is counted exactly once. A component instance adds one
+      # to the instance count and its definition geometry is traversed under
+      # the instance's inherited tag/material.
+      def takeoff_contribute(rows_by_key, entity, tag, material, tag_source, material_source, group_by, unit, min_area)
+        # UNIT_FACTORS converts input units -> inches; takeoff reports the
+        # reverse direction, so divide native inches by the factor.
+        factor = 1.0 / UNIT_FACTORS.fetch(unit)
+        if entity.is_a?(Sketchup::Face)
+          area = entity.area.to_f * factor * factor
+          return if area < min_area
+          takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+            row['face_area'] += area
+            row['face_count'] += 1
+          end
+        elsif entity.is_a?(Sketchup::Edge)
+          takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+            row['edge_length'] += entity.length.to_f * factor
+          end
+        elsif entity.is_a?(Sketchup::ComponentInstance)
+          takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+            row['component_instances'] += 1
+          end
+        end
+        return if drawable?(entity)
+
+        shell = takeoff_shell(entity)
+        return unless shell
+
+        faces = shell.to_a
+        volume = takeoff_shell_volume(faces, factor)
+        return unless volume && volume > 0.0
+        takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+          row['solid_volume'] += volume
+        end
+      end
+
+      def drawable?(entity)
+        entity.is_a?(Sketchup::Face) || entity.is_a?(Sketchup::Edge)
+      end
+
+      def takeoff_children(entity)
+        if entity.is_a?(Sketchup::ComponentInstance)
+          definition = entity.respond_to?(:definition) ? entity.definition : nil
+          definition&.entities
+        elsif entity.respond_to?(:entities)
+          entity.entities
+        end
+      end
+
+      # A container's own faces form its shell. Definitions of component
+      # instances are reached through takeoff_children, not here, so the same
+      # volume is not attributed twice.
+      def takeoff_shell(entity)
+        return nil if entity.is_a?(Sketchup::ComponentInstance)
+        return nil unless entity.respond_to?(:entities)
+
+        entity.entities
+      end
+
+      def takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity)
+        key = group_by.map { |dimension| dimension == 'tag' ? tag : material }
+        row = rows_by_key[key]
+        unless row
+          row = {
+            'tag' => group_by.include?('tag') ? tag : nil,
+            'material' => group_by.include?('material') ? material : nil,
+            'tag_source' => group_by.include?('tag') ? tag_source : nil,
+            'material_source' => group_by.include?('material') ? material_source : nil,
+            'face_area' => 0.0,
+            'face_count' => 0,
+            'edge_length' => 0.0,
+            'solid_volume' => 0.0,
+            'component_instances' => 0,
+            'entity_count' => 0,
+            'contributors' => []
+          }
+          rows_by_key[key] = row
+        end
+        row['entity_count'] += 1
+        if row['contributors'].length < MAX_TAKEOFF_CONTRIBUTORS
+          row['contributors'] << {
+            'persistent_id' => persistent_id(entity),
+            'type' => entity.typename.to_s
+          }
+        end
+        yield row
+      end
+
+      # Volume of a closed shell by the divergence theorem: sum the signed
+      # tetrahedra spanned by each triangulated face and the world origin.
+      # A shell is closed when every undirected edge is shared by exactly two
+      # faces. An open shell reports no volume rather than a guess.
+      def takeoff_shell_volume(faces, factor)
+        faces = faces.select { |face| face.is_a?(Sketchup::Face) }
+        return nil if faces.empty?
+        return nil unless takeoff_closed_shell?(faces)
+
+        volume = 0.0
+        faces.each do |face|
+          points = takeoff_face_points(face)
+          next if points.length < 3
+          (1...(points.length - 1)).each do |index|
+            volume += takeoff_tetrahedron(points[0], points[index], points[index + 1])
+          end
+        end
+        volume.abs * factor * factor * factor
+      end
+
+      def takeoff_closed_shell?(faces)
+        counts = Hash.new(0)
+        faces.each do |face|
+          points = takeoff_face_points(face)
+          next if points.length < 3
+          points.each_with_index do |point, index|
+            other = points[(index + 1) % points.length]
+            counts[[takeoff_point_key(point), takeoff_point_key(other)].sort] += 1
+          end
+        end
+        !counts.empty? && counts.values.all? { |count| count == 2 }
+      end
+
+      def takeoff_face_points(face)
+        return [] unless face.respond_to?(:outer_loop)
+
+        loop = face.outer_loop
+        return [] unless loop
+        vertices = loop.respond_to?(:vertices) ? loop.vertices : []
+        vertices.map do |vertex|
+          vertex.respond_to?(:position) ? vertex.position : vertex
+        end.select { |point| point.respond_to?(:x) && point.respond_to?(:y) && point.respond_to?(:z) }
+      end
+
+      def takeoff_point_key(point)
+        [point.x.to_f, point.y.to_f, point.z.to_f]
+      end
+
+      def takeoff_tetrahedron(a, b, c)
+        (
+          (a.x.to_f * (b.y.to_f * c.z.to_f - b.z.to_f * c.y.to_f)) -
+          (a.y.to_f * (b.x.to_f * c.z.to_f - b.z.to_f * c.x.to_f)) +
+          (a.z.to_f * (b.x.to_f * c.y.to_f - b.y.to_f * c.x.to_f))
+        ) / 6.0
       end
 
       def save_model(params)

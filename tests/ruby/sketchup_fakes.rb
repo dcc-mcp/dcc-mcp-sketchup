@@ -74,6 +74,34 @@ module Sketchup
     end
   end
 
+  # Component instance leaves: geometry lives in the definition, not on the
+  # instance itself, which the takeoff traversal follows.
+  class ComponentInstance
+    attr_accessor :layer, :material, :definition
+
+    def initialize(definition = nil)
+      @definition = definition
+      @layer = FakeLayer.new
+      @material = nil
+    end
+
+    def persistent_id
+      @persistent_id ||= FakeIds.next
+    end
+
+    def entityID
+      persistent_id + 1
+    end
+
+    def typename
+      'ComponentInstance'
+    end
+
+    def valid?
+      true
+    end
+  end
+
   class Layer
     attr_accessor :name
 
@@ -88,6 +116,85 @@ module Sketchup
 
     def visible=(value)
       @visible = value ? true : false
+    end
+  end
+
+  # Minimal drawable entities for the read-only quantity-takeoff contract.
+  # A face carries its polygon vertices so a closed shell can be measured by
+  # the same signed-tetrahedron formula the command uses; an edge carries a
+  # length in inches. Both expose the tag/material reads the grouping uses.
+  class Vertex
+    attr_reader :position
+
+    def initialize(position)
+      @position = position
+    end
+  end
+
+  class Loop
+    attr_reader :vertices
+
+    def initialize(points)
+      @vertices = points.map { |point| Vertex.new(point) }
+    end
+  end
+
+  class Face
+    attr_accessor :layer, :material
+
+    def initialize(points)
+      @outer_loop = Loop.new(points)
+    end
+
+    def outer_loop
+      @outer_loop
+    end
+
+    def area
+      # Shoelace in the XY plane; enough for deterministic contract totals.
+      points = @outer_loop.vertices.map(&:position)
+      sum = 0.0
+      points.each_with_index do |point, index|
+        other = points[(index + 1) % points.length]
+        sum += (point.x * other.y) - (other.x * point.y)
+      end
+      (sum / 2.0).abs
+    end
+
+    def typename
+      'Face'
+    end
+
+    def valid?
+      true
+    end
+
+    def persistent_id
+      @persistent_id ||= FakeIds.next
+    end
+  end
+
+  class Edge
+    attr_accessor :layer, :material
+
+    def initialize(length)
+      @length = length
+    end
+
+    def length
+      @length
+    end
+
+    def typename
+      'Edge'
+    end
+
+    def valid?
+      true
+    end
+
+    def persistent_id
+      @persistent_id ||= FakeIds.next
     end
   end
 end
@@ -247,6 +354,24 @@ class FakeGroupEntities
     @values << entity
     self
   end
+
+  # Contract helpers: place real drawable entities into this context with an
+  # explicit tag/material so the takeoff grouping can be asserted.
+  def add_drawable_face(points, layer: nil, material: nil)
+    face = Sketchup::Face.new(points)
+    face.layer = layer
+    face.material = material
+    @values << face
+    face
+  end
+
+  def add_drawable_edge(length, layer: nil, material: nil)
+    edge = Sketchup::Edge.new(length)
+    edge.layer = layer
+    edge.material = material
+    @values << edge
+    edge
+  end
 end
 
 class FakeLayer
@@ -400,6 +525,22 @@ class FakeEntities < FakeCollection
   def transform_entities(transformation, list)
     list.each { |entity| entity.translate(transformation.translation) }
     list
+  end
+
+  def add_drawable_face(points, layer: nil, material: nil)
+    face = Sketchup::Face.new(points)
+    face.layer = layer
+    face.material = material
+    @values << face
+    face
+  end
+
+  def add_drawable_edge(length, layer: nil, material: nil)
+    edge = Sketchup::Edge.new(length)
+    edge.layer = layer
+    edge.material = material
+    @values << edge
+    edge
   end
 end
 

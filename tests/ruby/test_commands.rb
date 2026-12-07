@@ -39,7 +39,7 @@ class CommandsTest < Minitest::Test
     assert_equal 'ok', result['status']
     assert_equal '2026.0', result['sketchup_version']
     assert_equal RUBY_VERSION, result['ruby_version']
-    assert_equal 29, result['command_count']
+    assert_equal 30, result['command_count']
     assert_equal Process.pid, result['host_pid']
     assert_equal DccMcp::SketchupAdapter::Commands::ADAPTER_VERSION, result['adapter_version']
     assert_equal File.expand_path('../../src/dcc_mcp_sketchup/sketchup_plugin', __dir__), result['plugin_path']
@@ -549,11 +549,150 @@ class CommandsTest < Minitest::Test
   end
 
   def test_read_only_commands_carry_no_verification_block
-    %w[diagnostics.ping model.inspect model.list_entities model.validate
-       materials.list scenes.list tags.list].each do |name|
+    %w[diagnostics.ping model.inspect model.list_entities model.quantity_takeoff
+       model.validate materials.list scenes.list tags.list].each do |name|
       result = @commands.execute(name, {})
 
       refute_includes result.keys, 'verification'
     end
+  end
+
+  # --- quantity takeoff --------------------------------------------------
+
+  def square_points(side = 1.0)
+    [
+      Geom::Point3d.new(0, 0, 0),
+      Geom::Point3d.new(side, 0, 0),
+      Geom::Point3d.new(side, side, 0),
+      Geom::Point3d.new(0, side, 0)
+    ]
+  end
+
+  def tag(name)
+    layer = Sketchup::Layer.new(name)
+    model.layers.add_existing(layer)
+    layer
+  end
+
+  def material(name)
+    model.materials.add(name)
+  end
+
+  def test_quantity_takeoff_groups_by_tag_and_converts_units
+    walls = tag('Walls')
+    model.entities.add_drawable_face(square_points, layer: walls)
+    model.entities.add_drawable_edge(12.0, layer: walls)
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
+
+    assert_equal 'quantity-takeoff-v1', result['rule_version']
+    assert_equal 'm2', result['area_unit']
+    assert_equal 'm3', result['volume_unit']
+    assert_equal 'm', result['length_unit']
+    assert_equal 'degrees', result['angle_unit']
+    assert_equal false, result['truncated']
+    row = result['rows'].fetch(0)
+    assert_equal 'Walls', row['tag']
+    assert_in_delta 0.000_645_16, row['face_area'], 0.000_000_01
+    assert_equal 1, row['face_count']
+    assert_in_delta 0.3048, row['edge_length'], 0.000_001
+    assert_equal 'direct', row['tag_source']
+  end
+
+  def test_quantity_takeoff_inherits_tag_and_material_from_parent_group
+    structure = tag('Structure')
+    brick = material('Brick')
+    group = model.entities.add_group
+    group.layer = structure
+    group.material = brick
+    group.entities.add_drawable_face(square_points)
+
+    result = @commands.execute(
+      'model.quantity_takeoff',
+      'group_by' => 'tag+material', 'unit' => 'meters'
+    )
+
+    row = result['rows'].fetch(0)
+    assert_equal 'Structure', row['tag']
+    assert_equal 'Brick', row['material']
+    assert_in_delta 0.000_645_16, row['face_area'], 0.000_000_01
+    assert_equal 'inherited', row['tag_source']
+    assert_equal 'inherited', row['material_source']
+  end
+
+  def test_quantity_takeoff_is_repeatable_and_read_only
+    model.entities.add_drawable_face(square_points)
+    before = [model.commits, model.aborts, model.entities.length, model.modified]
+
+    first = @commands.execute('model.quantity_takeoff', {})
+    second = @commands.execute('model.quantity_takeoff', {})
+
+    assert_equal first, second
+    assert_equal before, [model.commits, model.aborts, model.entities.length, model.modified]
+  end
+
+  def test_quantity_takeoff_filters_and_selection
+    walls = tag('Walls')
+    floor = tag('Floor')
+    model.entities.add_drawable_face(square_points, layer: walls)
+    model.entities.add_drawable_face(square_points, layer: floor)
+
+    filtered = @commands.execute(
+      'model.quantity_takeoff', 'filters' => { 'tag' => ['Floor'] }
+    )
+    assert_equal 1, filtered['row_count']
+    assert_equal 'Floor', filtered['rows'][0]['tag']
+
+    group = model.entities.add_group
+    group.layer = walls
+    selected = @commands.execute(
+      'model.quantity_takeoff', 'selection_ids' => [group.persistent_id]
+    )
+    assert_equal 'selection', selected['scope']
+    assert_equal 0, selected['row_count']
+  end
+
+  def test_quantity_takeoff_rejects_bad_parameters
+    assert_raises(ArgumentError) do
+      @commands.execute('model.quantity_takeoff', 'group_by' => 'colour')
+    end
+    assert_raises(ArgumentError) do
+      @commands.execute('model.quantity_takeoff', 'unit' => 'parsecs')
+    end
+    assert_raises(ArgumentError) do
+      @commands.execute('model.quantity_takeoff', 'selection_ids' => [])
+    end
+    assert_raises(ArgumentError) do
+      @commands.execute('model.quantity_takeoff', 'filters' => { 'kind' => ['Wall'] })
+    end
+  end
+
+  def test_quantity_takeoff_reports_truncation_within_bounds
+    502.times { model.entities.add_drawable_edge(1.0) }
+
+    result = @commands.execute('model.quantity_takeoff', {})
+
+    assert_equal true, result['truncated']
+    assert_operator result['entity_count'], :<=, 500
+    assert_operator result['rows'].length, :<=, 200
+  end
+
+  def test_quantity_takeoff_measures_closed_shell_volume
+    group = model.entities.add_group
+    side = 1.0 / 0.0254 # one inch-side cube in inches => 1 m3
+    points = [
+      [0, 0, 0], [side, 0, 0], [side, side, 0], [0, side, 0],
+      [0, 0, side], [side, 0, side], [side, side, side], [0, side, side]
+    ].map { |coords| Geom::Point3d.new(*coords) }
+    cube_faces = [
+      [0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+      [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]
+    ]
+    cube_faces.each { |indices| group.entities.add_drawable_face(indices.map { |i| points[i] }) }
+
+    result = @commands.execute('model.quantity_takeoff', 'unit' => 'meters')
+
+    row = result['rows'].fetch(0)
+    assert_in_delta 1.0, row['solid_volume'], 0.000_001
   end
 end
