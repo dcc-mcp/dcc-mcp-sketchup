@@ -1632,4 +1632,119 @@ class CommandsTest < Minitest::Test
       assert_in_delta 1.0, row['face_area'], 1e-9, "face_area at #{edge_count} edges"
     end
   end
+
+  # Tenth re-review: when the shared budget cuts off placement resolution the
+  # path is missing its outer transform and tag, so it must be discarded rather
+  # than measured as an unscaled, untagged face. A nested face placed through
+  # two instances (2x inner, 3x outer) reads 36 in2 under tag Outer; once the
+  # budget is spent before the outer placements are resolved, no 4 in2
+  # Untagged row may take its place.
+  def test_quantity_takeoff_discards_paths_with_unresolved_placements
+    [497, 498].each do |edge_count|
+      FakeIds.reset!
+      Sketchup.active_model = FakeModel.new
+      current = model
+      inner = FakeGroup.new
+      face = inner.entities.add_drawable_face(square_points)
+      face.parent = inner
+      current.register(face)
+      outer = FakeGroup.new
+      outer.entities.add_component_instance(inner, transformation: Geom::ScaleTransform.new(2, 2, 1))
+      instance = current.entities.add_component_instance(
+        outer, transformation: Geom::ScaleTransform.new(3, 3, 1)
+      )
+      instance.layer = Sketchup::Layer.new('Outer')
+      current.register(instance)
+      edges = edge_count.times.map do
+        current.entities.add_drawable_edge(1.0).tap { |edge| current.register(edge) }.persistent_id
+      end
+
+      result = @commands.execute(
+        'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => edges + [face.persistent_id]
+      )
+      rows = result['rows'].select { |row| row['face_count'].positive? }
+      if edge_count == 497
+        assert_equal 1, rows.length, "rows at #{edge_count} edges"
+        assert_equal 'Outer', rows.first['tag']
+        assert_in_delta 36.0, rows.first['face_area'], 1e-9
+      else
+        assert_empty rows, "complete rows at #{edge_count} edges"
+        assert_includes result['stop_reasons'], 'max_entities'
+      end
+    end
+  end
+
+  # Tenth re-review: a child already covered by an explicitly selected ancestor
+  # must not consume the final budget unit, or an uncovered sibling in the same
+  # parent is silently missed. Selecting the first of two definition faces plus
+  # the instance must still measure both faces at the exact-fit edge count.
+  def test_quantity_takeoff_overlapping_child_does_not_consume_budget
+    [495, 496].each do |edge_count|
+      FakeIds.reset!
+      Sketchup.active_model = FakeModel.new
+      current = model
+      leaf = FakeGroup.new
+      points = square_points
+      explicit = leaf.entities.add_drawable_face(points)
+      explicit.parent = leaf
+      current.register(explicit)
+      leaf.entities.add_drawable_face(
+        points.map { |point| Geom::Point3d.new(point.x + 2, point.y, point.z) }
+      )
+      instance = current.entities.add_component_instance(leaf)
+      current.register(instance)
+      edges = edge_count.times.map do
+        current.entities.add_drawable_edge(1.0).tap { |edge| current.register(edge) }.persistent_id
+      end
+
+      result = @commands.execute(
+        'model.quantity_takeoff', 'unit' => 'inches',
+        'selection_ids' => edges + [explicit.persistent_id, instance.persistent_id]
+      )
+      assert_equal 2, result['rows'].sum { |row| row['face_count'] }, "faces at #{edge_count} edges"
+    end
+  end
+
+  # Tenth re-review: separate closed solids in one definition must be screened
+  # by bounds before any solid-angle sampling. Without the prefilter each
+  # placement triggers a per-triangle containment test between the disjoint
+  # prisms, costing hundreds of thousands of calculations on the main thread.
+  def test_quantity_takeoff_disjoint_shells_skip_solid_angle_sampling
+    FakeIds.reset!
+    Sketchup.active_model = FakeModel.new
+    definition = FakeGroup.new
+    prism = lambda do |entities, shift|
+      rings = [0, 1].map do |z|
+        8.times.map do |index|
+          angle = index * 2 * Math::PI / 8
+          Geom::Point3d.new(shift + Math.cos(angle), Math.sin(angle), z)
+        end
+      end
+      faces = [rings.first.reverse, rings.last]
+      8.times do |index|
+        following = (index + 1) % 8
+        faces << [rings[0][index], rings[0][following], rings[1][following], rings[1][index]]
+      end
+      faces.each { |points| entities.add_drawable_face(points) }
+    end
+    prism.call(definition.entities, 0)
+    prism.call(definition.entities, 5)
+    4.times { model.entities.add_component_instance(definition) }
+
+    klass = Class.new(DccMcp::SketchupAdapter::Commands) do
+      attr_reader :solid_angle_calls
+
+      def takeoff_triangle_solid_angle(*arguments)
+        @solid_angle_calls = (@solid_angle_calls || 0) + 1
+        super
+      end
+    end
+    command = klass.new
+    result = command.execute('model.quantity_takeoff', 'unit' => 'inches')
+
+    assert_nil command.solid_angle_calls, 'disjoint shells must need no solid-angle sampling'
+    assert_equal 4, result['rows'].first['component_instances']
+    assert_operator result['rows'].first['solid_volume'], :>, 0.0
+    assert_equal false, result['truncated']
+  end
 end

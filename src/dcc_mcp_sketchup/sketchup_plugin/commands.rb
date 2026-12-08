@@ -316,14 +316,13 @@ module DccMcp
           child_path = ([item] + (path || [])).uniq
           pending = []
           takeoff_bounded_enum(children, budget) do |child|
-            next unless budget.consume
             # A child reached here may also have been selected explicitly and
-            # resolved into its own root path. Skip it when that full instance
-            # path is already queued: otherwise the traversal would measure it
-            # twice, while dropping the explicit root instead would lose the
-            # measurement entirely once the shared budget cuts this enumeration
-            # short before the child is reached.
+            # resolved into its own root path. Check coverage before spending
+            # budget: an already-covered child needs no new admission, and
+            # charging it can consume the final unit that an uncovered sibling
+            # still needs. Only genuinely new occurrences draw from the cap.
             next if seen_paths[takeoff_path_key([child] + child_path)]
+            next unless budget.consume
 
             pending << child
           end
@@ -448,23 +447,29 @@ module DccMcp
 
         definition = path[index]
         placements = []
-        takeoff_bounded_enum(definition.instances, budget) do |instance|
+        complete = takeoff_bounded_enum(definition.instances, budget) do |instance|
           # Each placement is a host item drawn from the shared budget. Without
           # consuming here, a definition with thousands of instances would be
           # fully copied into `placements` before the cap is ever applied.
-          break unless budget.consume
+          next unless budget.consume
 
           takeoff_check_deadline!
           placements << instance
         end
+        # A cut-off resolution cannot be measured correctly: discard the path
+        # entirely instead of reporting a subset of its occurrences as if the
+        # placement subtree were complete. A definition with genuinely no
+        # placements stays as-is, and a path whose last placement used the
+        # final budget unit is still complete.
+        return [] unless complete
         return [path] if placements.empty?
 
         expanded = []
         placements.each do |instance|
           outer = takeoff_parent_path(instance, budget)
           grown = path[0...index] + [instance, definition] + outer + path[(index + 1)..-1]
-          takeoff_expand_path(grown, budget, depth + 1).each do |complete|
-            expanded << complete
+          takeoff_expand_path(grown, budget, depth + 1).each do |resolved|
+            expanded << resolved
           end
         end
         expanded
@@ -490,17 +495,22 @@ module DccMcp
       # budget is spent so a deep tree of individually small collections cannot
       # visit far more items than the cap. Each call site charges its own items
       # with budget.consume; this guard ensures no further host item is pulled
-      # after the cap is hit and records 'max_entities' at that point.
+      # after the cap is hit and records 'max_entities' at that point. Returns
+      # false when the enumeration was cut short by the cap, so callers can
+      # discard incomplete results instead of treating them as complete.
       def takeoff_bounded_enum(collection, budget)
-        return unless collection.respond_to?(:each)
+        return true unless collection.respond_to?(:each)
 
+        complete = true
         collection.each do |item|
           if budget.exhausted?
             budget.stop('max_entities')
+            complete = false
             break
           end
           yield item
         end
+        complete
       end
 
       # Walk parent links from an entity's immediate parent outwards. The walk
@@ -1075,6 +1085,41 @@ module DccMcp
         points
       end
 
+      # Axis-aligned bounds of a component's transformed surface points. Used
+      # to reject impossible containment pairs before any geometry sampling.
+      def takeoff_shell_bounds(component, faces)
+        lower = [Float::INFINITY, Float::INFINITY, Float::INFINITY]
+        upper = [-Float::INFINITY, -Float::INFINITY, -Float::INFINITY]
+        component[:indices].each do |index|
+          outer, inner_loops = faces[index]
+          ([outer] + inner_loops).each do |loop|
+            next if loop.nil?
+
+            loop.each do |point|
+              next unless point.is_a?(Array) && point.length >= 3
+
+              (0..2).each do |axis|
+                value = point[axis].to_f
+                lower[axis] = value if value < lower[axis]
+                upper[axis] = value if value > upper[axis]
+              end
+            end
+          end
+        end
+        [lower, upper]
+      end
+
+      # True when the candidate's bounds fit inside the other shell's bounds.
+      # A shell strictly inside another cannot have any surface point outside
+      # the container's bounds (with a small tolerance for round-off), so a
+      # bounds miss rules out containment without any solid-angle work.
+      def takeoff_bounds_contained?(inner_bounds, outer_bounds)
+        (0..2).all? do |axis|
+          inner_bounds[0][axis] >= outer_bounds[0][axis] - 1e-9 &&
+            inner_bounds[1][axis] <= outer_bounds[1][axis] + 1e-9
+        end
+      end
+
       # Containment test for nested closed components. A candidate lies inside
       # another shell when a point of its own surface is strictly inside that
       # shell. We measure this by the signed solid angle subtended by the
@@ -1089,6 +1134,14 @@ module DccMcp
       # The shell's triangles are oriented consistently with its volume by
       # takeoff_shell_volume, using the same adjacency walk.
       def takeoff_shell_contains?(component, other, faces, orientations)
+        # Bounds prefilter: disjoint or partly-overlapping shells cannot be
+        # nested, so skip the expensive per-triangle solid-angle sampling.
+        # This bounds the main-thread cost when a definition places many
+        # separate solids in the same scope.
+        return false unless takeoff_bounds_contained?(
+          takeoff_shell_bounds(component, faces), takeoff_shell_bounds(other, faces)
+        )
+
         points = takeoff_shell_edge_points(component, faces)
         points.any? do |origin|
           takeoff_check_deadline!
