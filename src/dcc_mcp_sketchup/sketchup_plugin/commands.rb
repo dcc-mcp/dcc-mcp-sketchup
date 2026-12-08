@@ -286,18 +286,33 @@ module DccMcp
           own_material = takeoff_material(item)
           # The default layer means "not explicitly tagged": a container tag
           # wins over it, and it is only reported when no container has one.
+          # Keep the inherited context separate from the displayed tag: the
+          # default fallback is a grouping label, not something a child should
+          # later report as an inherited tag. Otherwise the same face reads
+          # "inherited" when reached through a default-tagged container and
+          # "unassigned" when selected on its own.
+          inherited_tag = tag
+          inherited_material = material
           default_tag = takeoff_default_tag(model)
           explicit_tag = own_tag && own_tag != default_tag ? own_tag : nil
+          effective_tag = explicit_tag || inherited_tag
+          effective_material = own_material || inherited_material
           tag_source = if explicit_tag
                          'direct'
-                       elsif tag
+                       elsif inherited_tag
                          'inherited'
                        else
                          'unassigned'
                        end
-          tag = explicit_tag || tag || default_tag
-          material_source = own_material ? 'direct' : (material ? 'inherited' : 'unassigned')
-          material = own_material || material
+          tag = effective_tag || default_tag
+          material_source = if own_material
+                              'direct'
+                            elsif inherited_material
+                              'inherited'
+                            else
+                              'unassigned'
+                            end
+          material = effective_material
           if !filters || takeoff_matches_filter?(tag, material, filters)
             takeoff_contribute(
               rows_by_key, item, tag, material, tag_source, material_source,
@@ -315,19 +330,22 @@ module DccMcp
           child_matrix = takeoff_compose_matrix(matrix, item)
           child_path = ([item] + (path || [])).uniq
           pending = []
-          takeoff_bounded_enum(children, budget) do |child|
-            # A child reached here may also have been selected explicitly and
-            # resolved into its own root path. Check coverage before spending
-            # budget: an already-covered child needs no new admission, and
-            # charging it can consume the final unit that an uncovered sibling
-            # still needs. Only genuinely new occurrences draw from the cap.
-            next if seen_paths[takeoff_path_key([child] + child_path)]
+          # A child already resolved as an explicit selection root is covered:
+          # skip it before the budget guard, or an already-covered child could
+          # spend the final unit and make an uncovered sibling look truncated.
+          covered = lambda { |child| seen_paths[takeoff_path_key([child] + child_path)] }
+          takeoff_bounded_enum(children, budget, covered) do |child|
             next unless budget.consume
 
             pending << child
           end
           pending.reverse_each do |child|
-            stack << [child, tag, material, child_matrix, depth + 1, [child] + child_path]
+            # Pass the parent's effective tag/material (its own explicit tag
+            # or what it inherited) as the child's context. The default label
+            # used for display is not meaningful context, so a default-tagged
+            # container does not turn into an "inherited" tag on its children.
+            stack << [child, effective_tag, effective_material, child_matrix,
+                      depth + 1, [child] + child_path]
           end
         end
 
@@ -456,13 +474,15 @@ module DccMcp
           takeoff_check_deadline!
           placements << instance
         end
-        # A cut-off resolution cannot be measured correctly: discard the path
-        # entirely instead of reporting a subset of its occurrences as if the
-        # placement subtree were complete. A definition with genuinely no
-        # placements stays as-is, and a path whose last placement used the
-        # final budget unit is still complete.
-        return [] unless complete
-        return [path] if placements.empty?
+        # Keep every placement admitted before the cap: each one resolves to a
+        # complete path, so dropping them would discard measurable occurrences
+        # only because a later sibling did not fit. The cutoff is already
+        # recorded by budget.stop('max_entities'). Only when no placement could
+        # be admitted at all is the branch unresolvable: a genuinely empty
+        # definition stays as-is, while one cut off before its first placement
+        # is dropped. Deeper expansion applies the same rule recursively, so
+        # branches missing an outer context are still discarded.
+        return complete ? [path] : [] if placements.empty?
 
         expanded = []
         placements.each do |instance|
@@ -498,11 +518,17 @@ module DccMcp
       # after the cap is hit and records 'max_entities' at that point. Returns
       # false when the enumeration was cut short by the cap, so callers can
       # discard incomplete results instead of treating them as complete.
-      def takeoff_bounded_enum(collection, budget)
+      def takeoff_bounded_enum(collection, budget, skip = nil)
         return true unless collection.respond_to?(:each)
 
         complete = true
         collection.each do |item|
+          # A caller may skip items already admitted through another path.
+          # Such items draw nothing from the cap, so check them before the
+          # guard: otherwise an already-covered item could consume the final
+          # unit that a genuinely new sibling still needs.
+          next if skip && skip.call(item)
+
           if budget.exhausted?
             budget.stop('max_entities')
             complete = false

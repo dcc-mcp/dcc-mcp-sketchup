@@ -1747,4 +1747,68 @@ class CommandsTest < Minitest::Test
     assert_operator result['rows'].first['solid_volume'], :>, 0.0
     assert_equal false, result['truncated']
   end
+
+  # Audit re-review: a definition placed 500 times, reached through a selected
+  # face, resolves 499 complete paths after the root consumes one budget unit.
+  # The 500th placement hits the cap and flags truncation, but the 499 fully
+  # resolved placements must still be measured, not discarded wholesale.
+  def test_quantity_takeoff_keeps_resolved_placements_when_budget_cuts_siblings
+    definition = FakeGroup.new
+    face = definition.entities.add_drawable_face(square_points)
+    face.parent = definition
+    model.register(face)
+    500.times { model.entities.add_component_instance(definition) }
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )
+    assert_equal 499, result['rows'].sum { |row| row['face_count'] }
+    assert_equal true, result['truncated']
+    assert_includes result['stop_reasons'], 'max_entities'
+    assert_equal 499, result['entity_count']
+  end
+
+  # Audit re-review: an already-covered child must be skipped before the budget
+  # guard. With 497 selected edges plus an explicit face inside a component and
+  # that instance selected, the face path consumes the final budget unit. The
+  # instance child enumeration reaches the same face already counted; charging
+  # it again previously produced a false max_entities truncation.
+  def test_quantity_takeoff_covered_child_does_not_spend_final_budget_unit
+    definition = FakeGroup.new
+    face = definition.entities.add_drawable_face(square_points)
+    face.parent = definition
+    model.register(face)
+    instance = model.entities.add_component_instance(definition)
+    model.register(instance)
+    edges = 497.times.map { model.entities.add_drawable_edge(1.0) }
+    edges.each { |edge| model.register(edge) }
+    ids = [face.persistent_id, instance.persistent_id] + edges.map(&:persistent_id)
+
+    result = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => ids
+    )
+    assert_equal false, result['truncated']
+    refute_includes result['stop_reasons'], 'max_entities'
+    assert_equal 1, result['rows'].sum { |row| row['face_count'] }
+    assert_equal 1, result['rows'].sum { |row| row['component_instances'] }
+  end
+
+  # Audit re-review: a component with no explicit tag and its face must report
+  # the same tag and source whether measured across the whole model or selected
+  # on its own. The default layer is a display label, not inherited context.
+  def test_quantity_takeoff_default_tag_is_not_inherited_context
+    definition = FakeGroup.new
+    face = definition.entities.add_drawable_face(square_points)
+    face.parent = definition
+    model.register(face)
+    model.entities.add_component_instance(definition)
+
+    full = @commands.execute('model.quantity_takeoff', 'unit' => 'inches')
+    single = @commands.execute(
+      'model.quantity_takeoff', 'unit' => 'inches', 'selection_ids' => [face.persistent_id]
+    )
+    assert_equal [%w[Untagged unassigned]], full['rows'].map { |row| [row['tag'], row['tag_source']] }
+    assert_equal single['rows'].map { |row| [row['tag'], row['tag_source']] },
+                 full['rows'].map { |row| [row['tag'], row['tag_source']] }
+  end
 end
