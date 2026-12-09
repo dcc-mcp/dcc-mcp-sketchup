@@ -317,11 +317,27 @@ def _run_bounded_command(command: Sequence[str], timeout: float = 10.0) -> dict[
     }
 
 
+def _venv_safe_python_path(value: str | Path) -> Path:
+    """Return an absolute interpreter path without following its own symlink.
+
+    ``Path.resolve()`` follows the ``python`` symlink inside a virtual
+    environment (created by ``uv venv`` or a standard POSIX venv) to the base
+    interpreter and drops access to that venv's site-packages. Resolving only
+    the parent directory keeps the final interpreter link (so the venv is
+    preserved) while still honouring directory symlinks and ``..`` with
+    filesystem semantics. Lexical normalization with ``os.path.abspath`` would
+    collapse ``..`` *before* following a symlinked parent and can select the
+    wrong venv on POSIX.
+    """
+    path = Path(os.path.expanduser(str(value)))
+    return path.parent.resolve() / path.name
+
+
 def _resolve_python(value: Optional[Path]) -> Path:
     configured = value
     if configured is None and os.environ.get("DCC_MCP_INSTALL_PYTHON"):
         configured = Path(os.environ["DCC_MCP_INSTALL_PYTHON"])
-    python = (configured or Path(sys.executable)).expanduser().resolve()
+    python = _venv_safe_python_path(configured or Path(sys.executable))
     if not python.is_file():
         raise InstallFailure(EXIT_PREFLIGHT, "python", f"Python interpreter not found: {python}")
     return python
@@ -511,7 +527,7 @@ print(json.dumps({
             f"dcc-mcp-core {environment['core_version']} is unsupported; "
             f"version {MIN_CORE_VERSION} or newer is required",
         )
-    if Path(str(environment.get("python") or "")).resolve() != python.resolve():
+    if _venv_safe_python_path(str(environment.get("python") or "")) != python:
         raise InstallFailure(
             EXIT_PREFLIGHT,
             "python",
@@ -657,7 +673,7 @@ def _installation_state(
         )
         or (
             expected_python is not None
-            and Path(str(receipt.get("python", ""))).resolve() != expected_python.resolve()
+            and _venv_safe_python_path(str(receipt.get("python", ""))) != expected_python
         )
     ):
         return "upgrade"
@@ -1200,7 +1216,7 @@ def install_extension(
         "sketchup_version": str(_plugin_dir_version(root)),
         "dcc_path": None,
         "plugins_dir": str(root),
-        "python": str(Path(sys.executable).resolve()),
+        "python": str(_venv_safe_python_path(sys.executable)),
         "server_path": str(executable),
         "server": _sidecar_manifest(executable),
     }
@@ -1682,12 +1698,12 @@ def verify_install(
             failure_reason="receipt paths do not match this SketchUp profile",
         )
         return result
-    receipt_python = Path(str(receipt.get("python", ""))).resolve()
-    if receipt_python != python.resolve():
+    receipt_python = _venv_safe_python_path(str(receipt.get("python", "")))
+    if receipt_python != python:
         result.update(
             failure_stage="interpreter",
             failure_reason=(
-                f"selected interpreter {python.resolve()} differs from receipt {receipt_python}; "
+                f"selected interpreter {python} differs from receipt {receipt_python}; "
                 "run upgrade --yes with the intended --python interpreter"
             ),
         )
