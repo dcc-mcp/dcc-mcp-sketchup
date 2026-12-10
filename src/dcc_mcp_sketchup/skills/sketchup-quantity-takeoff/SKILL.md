@@ -12,7 +12,7 @@ metadata:
   dcc-mcp:
     dcc: sketchup
     layer: domain
-    version: "0.3.4"  # x-release-please-version
+    version: "0.4.0"  # x-release-please-version
     stage: analysis
     search-hint: "SketchUp quantity takeoff BOQ area volume edge length counts by tag material inheritance units"
     tags: "sketchup,quantity-takeoff,boq,analysis,read-only"
