@@ -74,6 +74,45 @@ module Sketchup
     end
   end
 
+  # Component instance leaves: geometry lives in the definition, not on the
+  # instance itself, which the takeoff traversal follows. A transformation
+  # models the accumulated instance scale applied to its definition geometry.
+  class ComponentInstance
+    attr_accessor :layer, :material, :definition, :transformation, :parent
+
+    def initialize(definition = nil, transformation: nil)
+      @definition = definition
+      @transformation = transformation
+      @layer = FakeLayer.new
+      @material = nil
+      # Register this instance on its definition so a definition child can be
+      # resolved back to the placing instance, like the host's definition path.
+      definition.instances << self if definition.respond_to?(:instances)
+    end
+
+    # Mirrors SketchUp's ComponentInstance#entities (the definition's entities,
+    # reachable through the instance so callers can resolve a path inward).
+    def entities
+      definition&.entities
+    end
+
+    def persistent_id
+      @persistent_id ||= FakeIds.next
+    end
+
+    def entityID
+      persistent_id + 1
+    end
+
+    def typename
+      'ComponentInstance'
+    end
+
+    def valid?
+      true
+    end
+  end
+
   class Layer
     attr_accessor :name
 
@@ -90,6 +129,104 @@ module Sketchup
       @visible = value ? true : false
     end
   end
+
+  # Minimal drawable entities for the read-only quantity-takeoff contract.
+  # A face carries its polygon vertices so a closed shell can be measured by
+  # the same signed-tetrahedron formula the command uses; an edge carries a
+  # length in inches. Both expose the tag/material reads the grouping uses.
+  class Vertex
+    attr_reader :position
+
+    def initialize(position)
+      @position = position
+    end
+  end
+
+  class Loop
+    attr_reader :vertices
+
+    def initialize(points)
+      @vertices = points.map { |point| Vertex.new(point) }
+    end
+  end
+
+  class Face
+    attr_accessor :layer, :material, :parent
+
+    def initialize(points, inner_loops: [])
+      @outer_loop = Loop.new(points)
+      @loops = [@outer_loop] + inner_loops.map { |pts| Loop.new(pts) }
+    end
+
+    def outer_loop
+      @outer_loop
+    end
+
+    def loops
+      @loops
+    end
+
+    def area
+      # Shoelace in the XY plane; enough for deterministic contract totals.
+      points = @outer_loop.vertices.map(&:position)
+      sum = 0.0
+      points.each_with_index do |point, index|
+        other = points[(index + 1) % points.length]
+        sum += (point.x * other.y) - (other.x * point.y)
+      end
+      (sum / 2.0).abs
+    end
+
+    def typename
+      'Face'
+    end
+
+    def valid?
+      true
+    end
+
+    def persistent_id
+      @persistent_id ||= FakeIds.next
+    end
+  end
+
+  class Edge
+    attr_accessor :layer, :material, :parent
+
+    def initialize(length, start: nil, end_point: nil)
+      @length = length
+      @start_point = start
+      @end_point = end_point || (start && Geom::Point3d.new(start.x + length, start.y, start.z))
+      @layer = FakeLayer.new
+    end
+
+    # Optional endpoints let a fixture model a real directed edge so the
+    # takeoff can apply direction-specific non-uniform scaling. Edges created
+    # without endpoints still answer length and omit these reads.
+    def start
+      @start_point
+    end
+
+    def end
+      @end_point
+    end
+
+    def length
+      @length
+    end
+
+    def typename
+      'Edge'
+    end
+
+    def valid?
+      true
+    end
+
+    def persistent_id
+      @persistent_id ||= FakeIds.next
+    end
+  end
 end
 
 module Geom
@@ -100,6 +237,18 @@ module Geom
       @x = x
       @y = y
       @z = z
+    end
+  end
+
+  # A scale transform exposing the three basis vectors the takeoff reads to
+  # derive area/length/volume scale factors. Mirroring is a negative axis.
+  class ScaleTransform
+    attr_reader :xaxis, :yaxis, :zaxis
+
+    def initialize(sx, sy, sz)
+      @xaxis = Struct.new(:x, :y, :z).new(sx, 0.0, 0.0)
+      @yaxis = Struct.new(:x, :y, :z).new(0.0, sy, 0.0)
+      @zaxis = Struct.new(:x, :y, :z).new(0.0, 0.0, sz)
     end
   end
 
@@ -239,6 +388,10 @@ class FakeGroupEntities
     @values.length
   end
 
+  def each(&block)
+    @values.each(&block)
+  end
+
   def to_a
     @values.dup
   end
@@ -246,6 +399,49 @@ class FakeGroupEntities
   def <<(entity)
     @values << entity
     self
+  end
+
+  # Contract helpers: place real drawable entities into this context with an
+  # explicit tag/material so the takeoff grouping can be asserted.
+  def add_drawable_face(points, layer: nil, material: nil, inner_loops: [])
+    face = Sketchup::Face.new(points, inner_loops: inner_loops)
+    face.layer = layer || FakeLayer.new
+    face.material = material
+    face.parent = @group if @group
+    @values << face
+    face
+  end
+
+  def add_drawable_edge(length, layer: nil, material: nil, start: nil, end_point: nil)
+    edge = Sketchup::Edge.new(length, start: start, end_point: end_point)
+    edge.layer = layer || FakeLayer.new
+    edge.material = material
+    edge.parent = @group if @group
+    @values << edge
+    edge
+  end
+
+  def add_component_instance(definition, transformation: nil)
+    instance = Sketchup::ComponentInstance.new(definition, transformation: transformation)
+    # A host instance placed inside a container reports that container as its
+    # parent; takeoff uses it to resolve nested definition paths outward.
+    instance.parent = @group if @group
+    @values << instance
+    # Register definition members so they can be resolved by persistent_id as
+    # explicit selections, like a host entity picked inside a component. A
+    # definition owned by a group has no model reference; use the active one.
+    registry = @model || Sketchup.active_model
+    definition&.entities&.to_a&.each { |member| registry.register(member) }
+    instance
+  end
+
+  # Nested groups for depth-limit fixtures: the new group's entities parent
+  # points back at the group so inherited tags resolve along the chain.
+  def add_group
+    group = FakeGroup.new
+    group.parent = @group if @group
+    @values << group
+    group
   end
 end
 
@@ -256,11 +452,12 @@ class FakeLayer
 end
 
 class FakeGroup
-  attr_accessor :name, :material, :back_material, :layer
-  attr_reader :entities
+  attr_accessor :name, :material, :back_material, :layer, :parent
+  attr_reader :entities, :instances
 
   def initialize(members = [])
     @entities = FakeGroupEntities.new(self)
+    @instances = []
     members.each { |member| @entities << member }
     @bounds = FakeBounds.new(0, 0, 0)
     @name = ''
@@ -400,6 +597,28 @@ class FakeEntities < FakeCollection
   def transform_entities(transformation, list)
     list.each { |entity| entity.translate(transformation.translation) }
     list
+  end
+
+  def add_drawable_face(points, layer: nil, material: nil, inner_loops: [])
+    face = Sketchup::Face.new(points, inner_loops: inner_loops)
+    face.layer = layer || FakeLayer.new
+    face.material = material
+    @values << face
+    face
+  end
+
+  def add_drawable_edge(length, layer: nil, material: nil)
+    edge = Sketchup::Edge.new(length)
+    edge.layer = layer || FakeLayer.new
+    edge.material = material
+    @values << edge
+    edge
+  end
+
+  def add_component_instance(definition, transformation: nil)
+    instance = Sketchup::ComponentInstance.new(definition, transformation: transformation)
+    @values << instance
+    instance
   end
 end
 

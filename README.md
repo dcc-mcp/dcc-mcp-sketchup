@@ -10,7 +10,7 @@
 
 Production SketchUp adapter for the [DCC-MCP](https://github.com/dcc-mcp) ecosystem.
 It combines a small Ruby extension inside SketchUp with an external Python
-sidecar, exposing 28 typed tools without arbitrary Ruby execution.
+sidecar, exposing 29 typed tools without arbitrary Ruby execution.
 
 ![Typed SketchUp model inspection, construction, organization, validation, and interchange export](docs/images/sketchup-showcase.webp)
 
@@ -159,6 +159,7 @@ host versions, verification, transactional upgrade, receipt-driven uninstall, an
 | `sketchup-modeling` | box, cylinder, group, transform, rename, erase, select |
 | `sketchup-materials` | list, create, update, assign, remove |
 | `sketchup-scenes` | list/create/update/remove scenes and Tags |
+| `sketchup-quantity-takeoff` | read-only takeoff by tag/material with auditable units and bounds |
 
 File paths must be absolute. Existing export and copy targets are refused unless
 `overwrite=true`. Removing a material or Tag is refused while model content uses

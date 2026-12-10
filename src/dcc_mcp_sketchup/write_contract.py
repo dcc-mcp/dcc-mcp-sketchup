@@ -112,6 +112,7 @@ READ_ONLY_TOOLS = (
     "bridge.health",
     "model.inspect",
     "model.list_entities",
+    "model.quantity_takeoff",
     "model.validate",
     "materials.list",
     "scenes.list",

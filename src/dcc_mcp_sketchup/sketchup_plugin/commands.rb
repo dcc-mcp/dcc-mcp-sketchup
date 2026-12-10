@@ -9,6 +9,65 @@ module DccMcp
       MAX_LIST_ITEMS = 500
       MAX_OPTION_KEYS = 64
       MAX_PROBE_SYMBOLS = 128
+      MAX_TAKEOFF_IDS = 500
+      MAX_TAKEOFF_GROUPS = 200
+      MAX_TAKEOFF_CONTRIBUTORS = 20
+      MAX_TAKEOFF_DEPTH = 64
+      MAX_TAKEOFF_SHELL_FACES = 500
+      MAX_TAKEOFF_OPENINGS = 200
+      MAX_TAKEOFF_LOOP_VERTICES = 256
+      TAKEOFF_RULE_VERSION = 'quantity-takeoff-v10'
+      TAKEOFF_GROUP_KEYS = %w[tag material].freeze
+
+      # One enumeration budget for an entire takeoff run. Every host item
+      # pulled from a collection (roots, children, definition instances) draws
+      # from the same counter, so a deep tree of individually small collections
+      # cannot silently visit far more than the cap. Truncation is recorded at
+      # the moment the cap is hit, never lost to an early return. The budget's
+      # stop_reasons is the single source of truth for the run's truncation.
+      class TakeoffBudget
+        attr_reader :used, :stop_reasons
+
+        def initialize(limit)
+          @limit = limit
+          @used = 0
+          @stop_reasons = []
+        end
+
+        def consume
+          if @used >= @limit
+            stop('max_entities')
+            false
+          else
+            @used += 1
+            true
+          end
+        end
+
+        def exhausted?
+          @used >= @limit
+        end
+
+        def stop(reason)
+          @stop_reasons << reason unless @stop_reasons.include?(reason)
+        end
+      end
+      TAKEOFF_UNIT_SYMBOLS = {
+        'inches' => 'in', 'feet' => 'ft', 'millimeters' => 'mm',
+        'centimeters' => 'cm', 'meters' => 'm'
+      }.freeze
+      TAKEOFF_CALCULATION = {
+        'face_area' => 'true 3D effective face area: outer polygon minus qualifying openings, computed in cubic space by the Newell normal method, scaled by the accumulated instance/group transform and converted to area_unit',
+        'face_count' => 'count of drawable faces in scope',
+        'edge_length' => 'sum of edge.length (inches) scaled along its real 3D direction from Edge#start/#end (Vertex#position in hosts) through the accumulated transform, then converted to length_unit',
+        'solid_volume' => 'closed-shell signed-tetrahedron volume (cubic inches) over every face including inner opening walls. Inner loops are normalized against their own face outer loop before closure, adjacency and integration so winding direction does not change the result. Face orientation is made consistent across shared edges within each connected component; a shell whose orientation conflicts is rejected. Independent solids each contribute their absolute volume even when oppositely wound, while a genuinely nested cavity subtracts from its container; nesting is decided by the signed solid angle subtended by each shell at a point on another shell surface, which stays correct when a coplanar face is split into extra triangles. A truncated shell or one with capped openings contributes no volume. The result is scaled by the accumulated transform and converted to volume_unit; open shells contribute zero',
+        'component_instances' => 'count of component instance leaves in scope',
+        'inheritance' => 'source is direct when set on the measured entity, inherited when taken from a container ancestor, unassigned when neither is set, and mixed when a row has both direct and inherited contributions; tag_sources and material_sources list every source seen',
+        'instance_transform' => 'measurements use the full accumulated parent-to-entity 3x3 transform, including component instances and groups; lengths, areas and volumes use direction-specific scaling, and mirrored geometry counts positively',
+        'openings' => 'inner loops whose area is at or above min_opening_area (in area_unit squared) are deducted from face area; opening loops are bounded while enumerating, and a face whose openings were capped contributes no area and its container no volume; through-holes in a closed shell are deducted by the signed-tetrahedron shell formula, which counts every loop of every face',
+        'traversal' => 'traversal stops at entity, depth, shell, loop, opening and row limits; the entity limit bounds actual enumeration of roots, children and placement instances before the work is done, not just visited entities, and each resolved instance path is paid once by its placement so occurrences near the cap are not discarded; stop_reasons lists every limit actually hit; a truncated shell or one with unresolved face orientation contributes no volume; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
+        'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path; a definition child is resolved through every placing instance up to the model root, so nested instance transforms and tags are preserved; selecting a container and a descendant measures each full instance path once; otherwise the whole model root is traversed'
+      }.freeze
       ADAPTER_VERSION = '0.3.4' # x-release-please-version
       OPTION_KEY_PATTERN = /\A[a-z][a-z0-9_]{0,63}\z/.freeze
       PROBE_ENTRY_PATTERN = /\A[A-Z][A-Za-z0-9]*(?:::[A-Z][A-Za-z0-9]*)*[#.][A-Za-z_][A-Za-z0-9_]*[?!=]?\z/.freeze
@@ -28,6 +87,7 @@ module DccMcp
           'diagnostics.api_probe' => method(:api_probe),
           'model.inspect' => method(:inspect_model),
           'model.list_entities' => method(:list_entities),
+          'model.quantity_takeoff' => method(:quantity_takeoff),
           'model.save' => method(:save_model),
           'model.save_copy' => method(:save_copy),
           'model.validate' => method(:validate_model),
@@ -62,9 +122,10 @@ module DccMcp
 
         values = params.dup
         deadline = values.delete('_dcc_mcp_deadline_unix_ms')
-        if deadline && integer(deadline, 'deadline') < (Time.now.to_f * 1000).to_i
+        if deadline && integer(deadline, 'deadline') <= (Time.now.to_f * 1000).to_i
           raise 'SketchUp request expired before main-thread execution'
         end
+        @takeoff_deadline = deadline
         command.call(values)
       end
 
@@ -139,6 +200,1136 @@ module DccMcp
           'truncated' => values.length > limit,
           'scope' => 'root'
         }
+      end
+
+      # Read-only quantity takeoff. Walks the selected scope once and groups
+      # each drawable (face or edge) by the tag and material it inherits from
+      # itself or its nearest container ancestor. Nothing is written and no
+      # operation is opened, so repeated calls on an unchanged model return the
+      # same numbers.
+      #
+      # Counting rules are versioned in TAKEOFF_RULE_VERSION and echoed in every
+      # result together with the formulas, so a caller can trace a row back to
+      # the exact rule that produced it.
+      def quantity_takeoff(params)
+        require_keys(
+          params, %w[selection_ids group_by unit min_area min_opening_area filters]
+        )
+        selection = takeoff_scope(params)
+        group_by = takeoff_group_by(params)
+        unit = unit_name(params.fetch('unit', 'meters'))
+        min_area = params.key?('min_area') ? number(params['min_area'], 'min_area', 0.0) : 0.0
+        min_opening_area = if params.key?('min_opening_area')
+                             number(params['min_opening_area'], 'min_opening_area', 0.0)
+                           else
+                             0.0
+                           end
+        filters = takeoff_filters(params['filters'])
+        deadline = @takeoff_deadline
+
+        rows_by_key = {}
+        visited = 0
+        # One budget shared by root/path resolution, the traversal stack and
+        # every child/instance collection. Its stop_reasons are the run's single
+        # source of truth for truncation.
+        budget = TakeoffBudget.new(MAX_TAKEOFF_IDS)
+        stop_reasons = budget.stop_reasons
+        # An explicit stack keeps deep hierarchies off the Ruby call stack.
+        # Each frame carries the inherited tag/material, the full accumulated
+        # 3x3 transform and the instance path from model space to the entity.
+        # Resolving a selected definition child through every placing instance
+        # preserves each occurrence's scale and tag; distinct instances stay
+        # independent while a child under a selected container is visited once.
+        # Resolve roots and instance paths under the same shared budget that
+        # bounds the traversal, so a huge selection or heavily placed definition
+        # cannot be copied in full before the cap is applied.
+        paths = []
+        takeoff_bounded_enum(selection || model.entities, budget) do |item|
+          takeoff_check_deadline!
+          # Each root draws once from the shared budget; resolved instance
+          # paths are paid for by their placement expansions, so charging them
+          # here again nearly emptied the cap for heavily placed definitions.
+          next unless budget.consume
+
+          takeoff_instance_paths(item, budget).each { |path| paths << path }
+        end
+        # An entity reached through its placing instance and the instance
+        # itself resolve to the same path: dedup by full path key. Every
+        # explicitly resolved path stays in the stack, including a child whose
+        # ancestor was also selected. Duplicate measurement is prevented later,
+        # when traversal would reach the same full path: dropping it here would
+        # lose the child entirely if the ancestor's child enumeration is cut off
+        # by the shared budget before it gets there.
+        seen_paths = {}
+        stack = []
+        paths.each do |path|
+          key = takeoff_path_key(path)
+          next if seen_paths[key]
+
+          seen_paths[key] = true
+          inherited = takeoff_inherited(path)
+          stack << [path.first, inherited['tag'], inherited['material'],
+                    takeoff_start_matrix(path), 0, path]
+        end
+        stack.reverse!
+
+        until stack.empty?
+          item, tag, material, matrix, depth, path = stack.pop
+          takeoff_check_deadline!
+          next unless item.respond_to?(:valid?) && item.valid?
+          # Every stack frame was admitted by a budgeted enumeration above
+          # (a root, an instance or a child), so no extra consume is needed
+          # here: counting again would halve the cap for ordinary models.
+          visited += 1
+
+          own_tag = takeoff_tag(item)
+          own_material = takeoff_material(item)
+          # The default layer means "not explicitly tagged": a container tag
+          # wins over it, and it is only reported when no container has one.
+          # Keep the inherited context separate from the displayed tag: the
+          # default fallback is a grouping label, not something a child should
+          # later report as an inherited tag. Otherwise the same face reads
+          # "inherited" when reached through a default-tagged container and
+          # "unassigned" when selected on its own.
+          inherited_tag = tag
+          inherited_material = material
+          default_tag = takeoff_default_tag(model)
+          explicit_tag = own_tag && own_tag != default_tag ? own_tag : nil
+          effective_tag = explicit_tag || inherited_tag
+          effective_material = own_material || inherited_material
+          tag_source = if explicit_tag
+                         'direct'
+                       elsif inherited_tag
+                         'inherited'
+                       else
+                         'unassigned'
+                       end
+          tag = effective_tag || default_tag
+          material_source = if own_material
+                              'direct'
+                            elsif inherited_material
+                              'inherited'
+                            else
+                              'unassigned'
+                            end
+          material = effective_material
+          if !filters || takeoff_matches_filter?(tag, material, filters)
+            takeoff_contribute(
+              rows_by_key, item, tag, material, tag_source, material_source,
+              group_by, unit, min_area, min_opening_area, matrix, stop_reasons, path
+            )
+          end
+          takeoff_check_deadline!
+
+          if depth >= MAX_TAKEOFF_DEPTH
+            takeoff_stop(stop_reasons, 'max_depth') unless takeoff_children(item).nil?
+            next
+          end
+          children = takeoff_children(item)
+          next if children.nil?
+          child_matrix = takeoff_compose_matrix(matrix, item)
+          child_path = ([item] + (path || [])).uniq
+          pending = []
+          # A child already resolved as an explicit selection root is covered:
+          # skip it before the budget guard, or an already-covered child could
+          # spend the final unit and make an uncovered sibling look truncated.
+          covered = lambda { |child| seen_paths[takeoff_path_key([child] + child_path)] }
+          takeoff_bounded_enum(children, budget, covered) do |child|
+            next unless budget.consume
+
+            pending << child
+          end
+          pending.reverse_each do |child|
+            # Pass the parent's effective tag/material (its own explicit tag
+            # or what it inherited) as the child's context. The default label
+            # used for display is not meaningful context, so a default-tagged
+            # container does not turn into an "inherited" tag on its children.
+            stack << [child, effective_tag, effective_material, child_matrix,
+                      depth + 1, [child] + child_path]
+          end
+        end
+
+        takeoff_check_deadline!
+        rows = rows_by_key.values.sort_by { |row| [row['tag'].to_s, row['material'].to_s] }
+        if rows.length > MAX_TAKEOFF_GROUPS
+          rows = rows.first(MAX_TAKEOFF_GROUPS)
+          stop_reasons << 'max_rows' unless stop_reasons.include?('max_rows')
+        end
+        takeoff_finish_sources(rows)
+        symbol = TAKEOFF_UNIT_SYMBOLS.fetch(unit)
+        {
+          'rule_version' => TAKEOFF_RULE_VERSION,
+          'unit' => unit,
+          'area_unit' => "#{symbol}2",
+          'volume_unit' => "#{symbol}3",
+          'length_unit' => symbol,
+          'angle_unit' => 'degrees',
+          'group_by' => group_by,
+          'scope' => selection ? 'selection' : 'model',
+          'rows' => rows,
+          'row_count' => rows.length,
+          'entity_count' => visited,
+          'truncated' => !stop_reasons.empty?,
+          'stop_reasons' => stop_reasons,
+          'min_opening_area' => min_opening_area,
+          'opening_unit' => "#{symbol}2",
+          'calculation' => TAKEOFF_CALCULATION,
+          'limits' => {
+            'max_entities' => MAX_TAKEOFF_IDS,
+            'max_rows' => MAX_TAKEOFF_GROUPS,
+            'max_contributors' => MAX_TAKEOFF_CONTRIBUTORS,
+            'max_depth' => MAX_TAKEOFF_DEPTH,
+            'max_shell_faces' => MAX_TAKEOFF_SHELL_FACES,
+            'max_openings' => MAX_TAKEOFF_OPENINGS,
+            'max_loop_vertices' => MAX_TAKEOFF_LOOP_VERTICES
+          }
+        }
+      end
+
+      # Deadline set by execute() just before this command runs. Traversal,
+      # geometry and result assembly check it so a large model fails loudly
+      # rather than timing out at the bridge with a partial answer. The clock
+      # is a method so regression tests can drive it deterministically.
+      def takeoff_now_ms
+        (Time.now.to_f * 1000).to_i
+      end
+
+      def takeoff_check_deadline!
+        deadline = @takeoff_deadline
+        return unless deadline && takeoff_now_ms >= deadline
+
+        raise 'SketchUp quantity takeoff exceeded its deadline'
+      end
+
+      def takeoff_stop(reasons, reason)
+        reasons << reason unless reasons.include?(reason)
+      end
+
+      # Nearest meaningful tag/material from a container chain, ordered from
+      # the entity's immediate parent outwards. A chain entry is a container
+      # whose direct tag/material is inherited by the selected leaf.
+      def takeoff_inherited(chain)
+        ancestors = chain.drop(1)
+        default_tag = takeoff_default_tag(model)
+        tag = ancestors.map { |item| takeoff_tag(item) }
+                       .find { |value| value && value != default_tag }
+        material = ancestors.map { |item| takeoff_material(item) }.compact.first
+        { 'tag' => tag, 'material' => material }
+      end
+
+      # Stable identity for de-duplicating selection roots and their ancestors.
+      def takeoff_entity_key(entity)
+        entity.respond_to?(:persistent_id) ? entity.persistent_id : entity.object_id
+      end
+
+      # Resolve the placing paths for a selected entity. SketchUp reports the
+      # active instance path via Model#active_path, but an explicit selection
+      # may be deeper than the last edited context. An entity whose parent is a
+      # component definition needs the instance(s) that place it: every
+      # occurrence is measured with its own accumulated scale and tag, while
+      # selecting the instance and that face yields one occurrence.
+      #
+      # A path runs from the measured entity outwards through its containers
+      # and placing instances, ending at a model-root entity. Definitions have
+      # no transform of their own, so each definition frame is replaced by the
+      # instances that place it, repeatedly until no definition frames remain;
+      # the definition is kept beside its instance for tag/material inheritance.
+      def takeoff_instance_paths(entity, budget)
+        takeoff_check_deadline!
+        takeoff_expand_path([entity] + takeoff_parent_path(entity, budget), budget, 0)
+      end
+
+      # Walk outward from a selected entity to the model root. A definition
+      # frame is replaced by each instance that places it (kept beside the
+      # definition so its tag/material still inherit), then the instance's
+      # own parent chain is appended so definitions nested inside other
+      # definitions reach their outer placements too. Every placement comes
+      # from the shared budget, so branches cannot each spend a fresh cap and
+      # a product of placements cannot be copied past the total limit.
+      def takeoff_expand_path(path, budget, depth)
+        index = path.each_index.find do |position|
+          takeoff_definition?(path[position]) && !takeoff_placed_by?(path, position)
+        end
+        # No definition frame left to resolve: this path reaches the model
+        # root with its full transform and tag context and is complete.
+        return [path] if index.nil?
+
+        # An unresolved definition past the expansion depth cannot be measured
+        # correctly (its placing instance's scale and tag would be missing).
+        # Drop the path and flag the depth truncation rather than report a
+        # wrong value as complete.
+        if depth >= MAX_TAKEOFF_DEPTH
+          budget.stop('max_depth')
+          return []
+        end
+
+        definition = path[index]
+        placements = []
+        complete = takeoff_bounded_enum(definition.instances, budget) do |instance|
+          # Each placement is a host item drawn from the shared budget. Without
+          # consuming here, a definition with thousands of instances would be
+          # fully copied into `placements` before the cap is ever applied.
+          next unless budget.consume
+
+          takeoff_check_deadline!
+          placements << instance
+        end
+        # Keep every placement admitted before the cap: each one resolves to a
+        # complete path, so dropping them would discard measurable occurrences
+        # only because a later sibling did not fit. The cutoff is already
+        # recorded by budget.stop('max_entities'). Only when no placement could
+        # be admitted at all is the branch unresolvable: a genuinely empty
+        # definition stays as-is, while one cut off before its first placement
+        # is dropped. Deeper expansion applies the same rule recursively, so
+        # branches missing an outer context are still discarded.
+        return complete ? [path] : [] if placements.empty?
+
+        expanded = []
+        placements.each do |instance|
+          outer = takeoff_parent_path(instance, budget)
+          grown = path[0...index] + [instance, definition] + outer + path[(index + 1)..-1]
+          takeoff_expand_path(grown, budget, depth + 1).each do |resolved|
+            expanded << resolved
+          end
+        end
+        expanded
+      end
+
+      # A definition is a container that is placed through instances rather
+      # than being directly visible in model space.
+      def takeoff_definition?(entity)
+        entity.respond_to?(:instances) && entity.respond_to?(:entities)
+      end
+
+      # True when the frame just inside a definition is the instance that
+      # places it, so that definition has already been expanded in this path.
+      def takeoff_placed_by?(path, index)
+        return false if index.zero?
+
+        previous = path[index - 1]
+        previous.respond_to?(:definition) && previous.definition &&
+          takeoff_entity_key(previous.definition) == takeoff_entity_key(path[index])
+      end
+
+      # Enumerate a collection under the shared budget, stopping as soon as the
+      # budget is spent so a deep tree of individually small collections cannot
+      # visit far more items than the cap. Each call site charges its own items
+      # with budget.consume; this guard ensures no further host item is pulled
+      # after the cap is hit and records 'max_entities' at that point. Returns
+      # false when the enumeration was cut short by the cap, so callers can
+      # discard incomplete results instead of treating them as complete.
+      def takeoff_bounded_enum(collection, budget, skip = nil)
+        return true unless collection.respond_to?(:each)
+
+        complete = true
+        collection.each do |item|
+          # A caller may skip items already admitted through another path.
+          # Such items draw nothing from the cap, so check them before the
+          # guard: otherwise an already-covered item could consume the final
+          # unit that a genuinely new sibling still needs.
+          next if skip && skip.call(item)
+
+          if budget.exhausted?
+            budget.stop('max_entities')
+            complete = false
+            break
+          end
+          yield item
+        end
+        complete
+      end
+
+      # Walk parent links from an entity's immediate parent outwards. The walk
+      # is capped at the depth limit; a definition chain that cannot be fully
+      # resolved within that many frames is discarded by takeoff_expand_path
+      # with a max_depth stop reason rather than measured incompletely.
+      def takeoff_parent_path(entity, _budget)
+        path = []
+        seen = {}
+        current = entity
+        while current.respond_to?(:parent) && (parent = current.parent) && !seen[takeoff_entity_key(parent)]
+          break if path.length >= MAX_TAKEOFF_DEPTH
+
+          seen[takeoff_entity_key(parent)] = true
+          path << parent
+          current = parent
+        end
+        path
+      end
+
+      # Identity of an instance path. A definition child reached through two
+      # different instances has two distinct path keys. A resolved path keeps
+      # the definition beside its placing instance, while a traversal path
+      # carries only the instance; drop that definition frame so the two forms
+      # of the same full path compare equal and de-duplicate correctly.
+      def takeoff_path_key(path)
+        path.each_with_index.reject do |entity, index|
+          index.positive? && takeoff_placed_by?(path, index) && takeoff_definition?(entity)
+        end.map { |entity, _index| takeoff_entity_key(entity) }
+      end
+
+      # Accumulated transform for a selected entity: compose the transforms of
+      # its ancestors from the outermost inwards. The entity's own transform,
+      # when it has one, is applied by takeoff_compose_matrix when its children
+      # and its own shell are measured.
+      def takeoff_start_matrix(path)
+        matrix = takeoff_identity
+        path.drop(1).reverse_each do |ancestor|
+          # Definitions have no transformation of their own; their placing
+          # instance (already in the path) supplies it.
+          next if takeoff_definition?(ancestor)
+
+          matrix = takeoff_compose_matrix(matrix, ancestor)
+        end
+        matrix
+      end
+
+      # SketchUp places unmarked geometry on the default layer, so that name is
+      # the fallback group for a leaf with no explicit or inherited tag.
+      def takeoff_default_tag(current_model)
+        default = current_model.layers[0] if current_model.respond_to?(:layers)
+        name = default.respond_to?(:name) ? default.name.to_s : ''
+        name.empty? ? nil : name
+      end
+
+      def takeoff_finish_sources(rows)
+        rows.each do |row|
+          { 'tag_source' => 'tag_sources', 'material_source' => 'material_sources' }.each do |field, plural|
+            values = row.delete(plural) || []
+            row[field] = values.length > 1 ? 'mixed' : (values.first || 'unassigned')
+            row[plural] = values.uniq
+          end
+          ids = row.delete('_entity_ids') || {}
+          row['contributors_truncated'] = ids.length > row['contributors'].length
+        end
+      end
+
+      def takeoff_scope(params)
+        return nil unless params.key?('selection_ids') && !params['selection_ids'].nil?
+
+        values = params['selection_ids']
+        raise ArgumentError, 'selection_ids must be an array' unless values.is_a?(Array)
+        unless values.length.between?(1, MAX_TAKEOFF_IDS)
+          raise ArgumentError, "selection_ids must contain 1 to #{MAX_TAKEOFF_IDS} values"
+        end
+
+        entities(values)
+      end
+
+      # Optional narrowing by tag/material name. A filter is an object with
+      # `tag` and/or `material` arrays; a contribution is kept when at least
+      # one requested tag (if any) and one requested material (if any) match.
+      # Filtering narrows only contributions, not traversal, so descendants of
+      # a filtered container are still visited.
+      def takeoff_filters(value)
+        return nil if value.nil?
+
+        raise ArgumentError, 'filters must be an object' unless value.is_a?(Hash)
+        tags = takeoff_filter_names(value['tag'], 'filters.tag')
+        materials = takeoff_filter_names(value['material'], 'filters.material')
+        raise ArgumentError, 'filters must contain tag or material' if tags.nil? && materials.nil?
+
+        { 'tag' => tags, 'material' => materials }
+      end
+
+      def takeoff_filter_names(value, name)
+        return nil if value.nil?
+        raise ArgumentError, "#{name} must be an array" unless value.is_a?(Array)
+        unless value.length.between?(1, MAX_TAKEOFF_IDS)
+          raise ArgumentError, "#{name} must contain 1 to #{MAX_TAKEOFF_IDS} values"
+        end
+        value.each { |item| non_empty_string(item, name) }
+      end
+
+      def takeoff_matches_filter?(tag, material, filters)
+        if filters['tag'] && !filters['tag'].include?(tag)
+          return false
+        end
+        if filters['material'] && !filters['material'].include?(material)
+          return false
+        end
+        true
+      end
+
+      def takeoff_group_by(params)
+        value = params.fetch('group_by', 'tag')
+        case value
+        when 'tag' then ['tag']
+        when 'material' then ['material']
+        when 'tag+material' then TAKEOFF_GROUP_KEYS
+        else raise ArgumentError, 'group_by must be tag, material, or tag+material'
+        end
+      end
+
+      def takeoff_tag(entity)
+        return nil unless entity.respond_to?(:layer) && entity.layer
+
+        name = entity.layer.name.to_s
+        name.empty? ? nil : name
+      end
+
+      def takeoff_material(entity)
+        return nil unless entity.respond_to?(:material)
+
+        material = entity.material
+        return nil unless material
+
+        name = (material.respond_to?(:display_name) ? material.display_name : material.name).to_s
+        name.empty? ? nil : name
+      end
+
+      # Measure drawables in the full accumulated 3D transform of their scope.
+      # Faces and edges are visited directly; a group or component instance is
+      # additionally measured once through the closed shell of its own
+      # entities/definition (signed-tetrahedron volume), with every loop point
+      # transformed first. Because scaling happens on the geometry itself,
+      # non-uniform scales and rotations are measured correctly without any
+      # single scalar factor.
+      def takeoff_contribute(rows_by_key, entity, tag, material, tag_source, material_source,
+                             group_by, unit, min_area, min_opening_area, matrix, stop_reasons, path)
+        # UNIT_FACTORS converts input units -> inches; takeoff reports the
+        # reverse direction, so divide native inches by the factor.
+        factor = 1.0 / UNIT_FACTORS.fetch(unit)
+        effective = takeoff_compose_matrix(matrix, entity)
+        if entity.is_a?(Sketchup::Face)
+          loops = takeoff_face_loops(entity, effective)
+          # A capped loop or an unbounded set of openings cannot be measured
+          # accurately. Mark the result truncated and skip the affected area,
+          # so no shrunken number is silently reported as complete.
+          takeoff_stop(stop_reasons, loops[:capped_reason]) if loops[:capped]
+          area_native = if loops[:capped]
+                          0.0
+                        elsif loops[:outer].empty?
+                          entity.area.to_f
+                        else
+                          takeoff_effective_area(
+                            loops[:outer], loops[:inner], factor, min_opening_area, stop_reasons
+                          )
+                        end
+          area = area_native * factor * factor
+          return if area < min_area
+          takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+            row['face_area'] += area
+            row['face_count'] += 1
+          end
+        elsif entity.is_a?(Sketchup::Edge)
+          length = entity.length.to_f * takeoff_edge_scale(effective, entity)
+          takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+            row['edge_length'] += length * factor
+          end
+        elsif entity.is_a?(Sketchup::ComponentInstance)
+          takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+            row['component_instances'] += 1
+          end
+        end
+        shell = if entity.is_a?(Sketchup::ComponentInstance)
+                  entity.respond_to?(:definition) ? entity.definition&.entities : nil
+                elsif drawable?(entity)
+                  nil
+                else
+                  takeoff_shell(entity)
+                end
+        return unless shell
+
+        # Enumerate with a bound so an unbounded shell cannot be fully
+        # materialised before the face cap is applied. A shell that exceeds
+        # any limit cannot be proven complete, so its prefix is never treated
+        # as a closed solid: skip volume entirely while keeping other measures.
+        faces = []
+        shell_size = 0
+        shell.each do |face|
+          shell_size += 1
+          faces << face if faces.length < MAX_TAKEOFF_SHELL_FACES
+          break if shell_size > MAX_TAKEOFF_SHELL_FACES
+        end
+        if shell_size > faces.length
+          takeoff_stop(stop_reasons, 'max_shell_faces')
+          return
+        end
+        shell_capped = false
+        shell_cap_reason = nil
+        transformed = faces.map do |face|
+          loops = takeoff_face_loops(face, effective)
+          shell_capped ||= loops[:capped]
+          shell_cap_reason ||= loops[:capped_reason]
+          [loops[:outer], loops[:inner]]
+        end
+        if shell_capped
+          takeoff_stop(stop_reasons, shell_cap_reason || 'max_loop_vertices')
+          return
+        end
+
+        volume = takeoff_shell_volume(transformed, factor, stop_reasons)
+        return unless volume && volume > 0.0
+        takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity) do |row|
+          row['solid_volume'] += volume
+        end
+      end
+
+      def drawable?(entity)
+        entity.is_a?(Sketchup::Face) || entity.is_a?(Sketchup::Edge)
+      end
+
+      def takeoff_children(entity)
+        if entity.is_a?(Sketchup::ComponentInstance)
+          definition = entity.respond_to?(:definition) ? entity.definition : nil
+          definition&.entities
+        elsif entity.respond_to?(:entities)
+          entity.entities
+        end
+      end
+
+      # A container's own faces form its shell. Definitions of component
+      # instances are reached through takeoff_children, not here, so the same
+      # volume is not attributed twice.
+      def takeoff_shell(entity)
+        return nil if entity.is_a?(Sketchup::ComponentInstance)
+        return nil unless entity.respond_to?(:entities)
+
+        entity.entities
+      end
+
+      def takeoff_row(rows_by_key, tag, material, tag_source, material_source, group_by, entity)
+        key = group_by.map { |dimension| dimension == 'tag' ? tag : material }
+        row = rows_by_key[key]
+        unless row
+          row = {
+            'tag' => group_by.include?('tag') ? tag : nil,
+            'material' => group_by.include?('material') ? material : nil,
+            'tag_source' => nil,
+            'material_source' => nil,
+            'tag_sources' => [],
+            'material_sources' => [],
+            'face_area' => 0.0,
+            'face_count' => 0,
+            'edge_length' => 0.0,
+            'solid_volume' => 0.0,
+            'component_instances' => 0,
+            'entity_count' => 0,
+            'contributors' => [],
+            '_entity_ids' => {}
+          }
+          rows_by_key[key] = row
+        end
+        if group_by.include?('tag') && !row['tag_sources'].include?(tag_source)
+          row['tag_sources'] << tag_source
+        end
+        if group_by.include?('material') && !row['material_sources'].include?(material_source)
+          row['material_sources'] << material_source
+        end
+        entity_id = persistent_id(entity)
+        first_contribution = !row['_entity_ids'].key?(entity_id)
+        row['_entity_ids'][entity_id] = true
+        if first_contribution
+          row['entity_count'] += 1
+          if row['contributors'].length < MAX_TAKEOFF_CONTRIBUTORS
+            row['contributors'] << {
+              'persistent_id' => entity_id,
+              'type' => entity.typename.to_s
+            }
+          end
+        end
+        yield row
+      end
+
+      # A 3x3 linear transform is stored as three row vectors. Applying it to
+      # geometry rather than collapsing it to three scalar factors is what makes
+      # non-uniform instance/group scales measure correctly.
+      def takeoff_identity
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+      end
+
+      def takeoff_matrix(entity)
+        transformation = entity.respond_to?(:transformation) ? entity.transformation : nil
+        return nil unless transformation
+
+        xaxis = transformation.respond_to?(:xaxis) ? transformation.xaxis : nil
+        yaxis = transformation.respond_to?(:yaxis) ? transformation.yaxis : nil
+        zaxis = transformation.respond_to?(:zaxis) ? transformation.zaxis : nil
+        return nil unless xaxis && yaxis && zaxis
+
+        columns = [xaxis, yaxis, zaxis].map do |axis|
+          [axis.x.to_f, axis.y.to_f, axis.z.to_f]
+        end
+        (0..2).map { |row| columns.map { |column| column[row] } }
+      rescue StandardError
+        nil
+      end
+
+      def takeoff_compose_matrix(parent, entity)
+        local = takeoff_matrix(entity)
+        return parent unless local
+
+        (0..2).map do |row|
+          (0..2).map do |column|
+            (0..2).sum { |index| parent[row][index] * local[index][column] }
+          end
+        end
+      end
+
+      def takeoff_apply_matrix(matrix, point)
+        vector = [point.x.to_f, point.y.to_f, point.z.to_f]
+        (0..2).map { |row| (0..2).sum { |column| matrix[row][column] * vector[column] } }
+      end
+
+      # Edges with explicit endpoints are scaled along their real direction;
+      # otherwise the largest axis scale is a deterministic, conservative
+      # length bound (the API does not expose a direction to be more precise).
+      def takeoff_edge_scale(matrix, entity)
+        ends = if entity.respond_to?(:start) && entity.respond_to?(:end)
+                 [takeoff_endpoint(entity.start), takeoff_endpoint(entity.end)]
+               elsif entity.respond_to?(:vertices) && entity.vertices.length >= 2
+                 [takeoff_endpoint(entity.vertices.first), takeoff_endpoint(entity.vertices.last)]
+               end
+        if ends && ends.all? { |point| point.respond_to?(:x) }
+          first = takeoff_apply_matrix(matrix, ends[0])
+          last = takeoff_apply_matrix(matrix, ends[1])
+          delta = (0..2).map { |index| last[index] - first[index] }
+          magnitude = Math.sqrt(delta.sum { |component| component * component })
+          a = %i[x y z].map { |axis| ends[0].send(axis).to_f }
+          b = %i[x y z].map { |axis| ends[1].send(axis).to_f }
+          original = Math.sqrt((0..2).sum { |index| (b[index] - a[index])**2 })
+          return magnitude / original if original > 0.0
+        end
+        axis_lengths = (0..2).map { |axis| Math.sqrt((0..2).sum { |row| matrix[row][axis]**2 }) }
+        # Without endpoint direction a single scale must be chosen. A uniform
+        # transform makes the choice exact; otherwise use the largest axis as a
+        # deterministic bound rather than an arbitrary geometric mean.
+        return axis_lengths.first if axis_lengths.uniq.length <= 1
+
+        axis_lengths.max
+      end
+
+      # SketchUp's Edge#start/#end return Sketchup::Vertex, whose coordinates
+      # live on #position; older fakes return a Point3d directly.
+      def takeoff_endpoint(value)
+        value.respond_to?(:position) ? value.position : value
+      end
+
+      # Outer area minus qualifying openings, all in transformed square inches.
+      def takeoff_effective_area(outer_points, loops, factor, min_opening_area, stop_reasons)
+        openings = takeoff_openings(loops, factor, min_opening_area, stop_reasons)
+        takeoff_polygon_area(outer_points) - openings.sum { |opening| opening[:area] }
+      end
+
+      def takeoff_openings(loops, factor, min_opening_area, stop_reasons)
+        return [] if loops.nil? || loops.empty?
+
+        if loops.length > MAX_TAKEOFF_OPENINGS
+          takeoff_stop(stop_reasons, 'max_openings')
+          loops = loops.first(MAX_TAKEOFF_OPENINGS)
+        end
+        loops.map do |points|
+          next if points.length < 3
+
+          native_area = takeoff_polygon_area(points)
+          next if native_area * factor * factor < min_opening_area
+
+          { points: points, area: native_area }
+        end.compact
+      end
+
+      # Newell's method: the true area of a 3D polygon regardless of its plane.
+      # A shoelace in XY alone reports zero for vertical walls.
+      def takeoff_polygon_area(points)
+        return 0.0 if points.length < 3
+
+        normal = [0.0, 0.0, 0.0]
+        points.each_with_index do |point, index|
+          other = points[(index + 1) % points.length]
+          a = Array(point)
+          b = Array(other)
+          normal[0] += (a[1] - b[1]) * (a[2] + b[2])
+          normal[1] += (a[2] - b[2]) * (a[0] + b[0])
+          normal[2] += (a[0] - b[0]) * (a[1] + b[1])
+        end
+        Math.sqrt(normal.sum { |component| component * component }) / 2.0
+      end
+
+      # Volume of a closed shell by the divergence theorem. Every loop of every
+      # face participates through its tetrahedron fan. The signed fan of a
+      # single face only has meaning relative to its neighbours: a shell whose
+      # faces are not consistently wound (for example one face reversed) makes
+      # their contributions cancel incorrectly. We therefore first derive a
+      # consistent orientation across every shared edge; if the host's winding
+      # cannot be resolved into one, volume is rejected instead of reported.
+      #
+      # Inner loops are oriented against their own face's outer loop by Newell
+      # normal, so a hole is subtracted regardless of how the host winds it.
+      # A shell is closed when every undirected loop edge is shared by exactly
+      # two faces. `faces` is [outer_points, inner_loops] pairs already mapped
+      # into the scope's transformed coordinate space.
+      def takeoff_shell_volume(faces, factor, stop_reasons)
+        faces = faces.select { |outer, _inner| outer.length >= 3 }
+        return nil if faces.empty?
+        # Orient every inner loop against its own face's outer loop once, up
+        # front. Adjacency, closure and the tetrahedron fan must all see the
+        # same winding: deriving closure from the host's raw loops while
+        # reversing inner loops only during integration let two inputs that
+        # describe the identical solid produce 12 in3 or 0 in3.
+        faces = faces.map do |outer, inner_loops|
+          normal = takeoff_loop_normal(outer)
+          [outer, inner_loops.map do |points|
+            next points if points.length < 3
+
+            inner_normal = takeoff_loop_normal(points)
+            aligned = (0..2).sum { |axis| normal[axis] * inner_normal[axis] } >= 0.0
+            # A shell's opening is bounded by an inner loop wound against its
+            # own face. Reversing a wrongly wound loop makes closure, adjacency
+            # and integration agree on one winding for the same geometry.
+            aligned ? points.reverse : points
+          end]
+        end
+        return nil unless takeoff_closed_shell?(faces)
+
+        # Adjacency across shared edges. On a consistently wound surface two
+        # neighbouring faces traverse their shared edge in opposite directions;
+        # when they traverse it the same way, one of them is reversed.
+        edge_owners = Hash.new { |hash, key| hash[key] = [] }
+        faces.each_with_index do |(outer, inner_loops), index|
+          ([outer] + inner_loops).each do |points|
+            next if points.length < 3
+
+            points.each_with_index do |point, vertex|
+              other = points[(vertex + 1) % points.length]
+              edge = [point, other].sort
+              edge_owners[edge] << [index, edge[0] == point]
+            end
+          end
+        end
+        adjacency = Array.new(faces.length) { [] }
+        edge_owners.each_value do |owners|
+          next unless owners.length == 2
+
+          (first, first_forward) = owners[0]
+          (second, second_forward) = owners[1]
+          next if first == second
+
+          # A closed shell shares each edge with exactly two faces. In a
+          # consistently wound shell those two traverse the edge in opposite
+          # directions (one forward, one backward); equal directions means one
+          # face is wound against its neighbour and must be flipped.
+          same_direction = first_forward == second_forward
+          adjacency[first] << [second, same_direction]
+          adjacency[second] << [first, same_direction]
+        end
+
+        # Base fan per face: the sign volume of its outer polygon minus the
+        # sign volume of each opening, using the same normalized winding the
+        # adjacency walk above relies on. The per-component sign applied below
+        # then enforces a consistent global orientation.
+        base = faces.each_with_index.map do |(outer, inner_loops), _index|
+          takeoff_check_deadline!
+          fan = takeoff_loop_volume(outer)
+          inner_loops.each do |points|
+            next if points.length < 3
+
+            # Inner loops are now wound against the outer loop, so their
+            # signed fan subtracts the opening from the face's contribution.
+            fan += takeoff_loop_volume(points)
+          end
+          fan
+        end
+
+        # Propagate a consistent orientation across every connected component.
+        # A face reached with two conflicting orientations is not orientable,
+        # so the volume is rejected. Each component gets its own sign from its
+        # signed fan sum: disjoint solids must both contribute positively even
+        # when one was supplied with every face reversed. Nested components are
+        # then signed by containment depth so a void subtracts from its solid.
+        relative = Array.new(faces.length)
+        visited = Array.new(faces.length, false)
+        components = []
+        faces.each_index do |start|
+          next if visited[start]
+
+          visited[start] = true
+          relative[start] = false
+          queue = [start]
+          indices = []
+          signed = 0.0
+          until queue.empty?
+            index = queue.shift
+            takeoff_check_deadline!
+            indices << index
+            signed += relative[index] ? -base[index] : base[index]
+            adjacency[index].each do |(neighbour, same_direction)|
+              expected = same_direction ? !relative[index] : relative[index]
+              return nil if visited[neighbour] && relative[neighbour] != expected
+              next if visited[neighbour]
+
+              visited[neighbour] = true
+              relative[neighbour] = expected
+              queue << neighbour
+            end
+          end
+          components << {
+            indices: indices, volume: signed.abs, signed: signed,
+            flipped: indices.to_h { |index| [index, relative[index]] }
+          }
+        end
+
+        # Containment depth decides the sign: a cavity inside a solid is at
+        # depth 1 (subtract), an island inside that cavity at depth 2 (add),
+        # and a disjoint solid at depth 0 (add). Winding never decides sign,
+        # so two identical shells at the same centre always yield the same
+        # volume whatever their relative orientation.
+        containment = components.map do |component|
+          components.map do |other|
+            !other.equal?(component) && takeoff_shell_contains?(component, other, faces, other[:flipped])
+          end
+        end
+        volume = components.each_with_index.sum do |component, index|
+          depth = containment[index].count { |contained| contained }
+          (depth.even? ? 1.0 : -1.0) * component[:volume]
+        end
+        volume.abs * factor * factor * factor
+      end
+
+      # Midpoints of every surface edge of a connected shell component. A ray
+      # cast from such a point tests whether the component's surface lies
+      # inside another closed shell, which differs from a centroid test when
+      # two shells share a centre (concentric cubes).
+      def takeoff_shell_edge_points(component, faces)
+        points = []
+        component[:indices].each do |index|
+          outer, inner_loops = faces[index]
+          ([outer] + inner_loops).each do |loop|
+            next if loop.nil? || loop.length < 3
+
+            loop.each_with_index do |vertex, position|
+              other = loop[(position + 1) % loop.length]
+              point = Array(vertex)
+              neighbour = Array(other)
+              next unless point.length >= 3 && neighbour.length >= 3
+              next unless point.first.is_a?(Numeric) && neighbour.first.is_a?(Numeric)
+
+              points << (0..2).map { |axis| (point[axis].to_f + neighbour[axis].to_f) / 2.0 }
+            end
+          end
+        end
+        points
+      end
+
+      # Axis-aligned bounds of a component's transformed surface points. Used
+      # to reject impossible containment pairs before any geometry sampling.
+      def takeoff_shell_bounds(component, faces)
+        lower = [Float::INFINITY, Float::INFINITY, Float::INFINITY]
+        upper = [-Float::INFINITY, -Float::INFINITY, -Float::INFINITY]
+        component[:indices].each do |index|
+          outer, inner_loops = faces[index]
+          ([outer] + inner_loops).each do |loop|
+            next if loop.nil?
+
+            loop.each do |point|
+              next unless point.is_a?(Array) && point.length >= 3
+
+              (0..2).each do |axis|
+                value = point[axis].to_f
+                lower[axis] = value if value < lower[axis]
+                upper[axis] = value if value > upper[axis]
+              end
+            end
+          end
+        end
+        [lower, upper]
+      end
+
+      # True when the candidate's bounds fit inside the other shell's bounds.
+      # A shell strictly inside another cannot have any surface point outside
+      # the container's bounds (with a small tolerance for round-off), so a
+      # bounds miss rules out containment without any solid-angle work.
+      def takeoff_bounds_contained?(inner_bounds, outer_bounds)
+        (0..2).all? do |axis|
+          inner_bounds[0][axis] >= outer_bounds[0][axis] - 1e-9 &&
+            inner_bounds[1][axis] <= outer_bounds[1][axis] + 1e-9
+        end
+      end
+
+      # Containment test for nested closed components. A candidate lies inside
+      # another shell when a point of its own surface is strictly inside that
+      # shell. We measure this by the signed solid angle subtended by the
+      # shell's oriented triangles at the point: it is +/-4*pi for a point
+      # inside a closed oriented surface and 0 outside. Unlike an odd-parity
+      # ray test, the solid angle is additive, so a ray passing exactly through
+      # a shared edge or vertex (introduced by coplanar splits) cannot make two
+      # adjacent triangles both count the crossing and flip the parity.
+      #
+      # A surface point is used instead of a centroid because two shells
+      # sharing the same centre would otherwise report mutual containment.
+      # The shell's triangles are oriented consistently with its volume by
+      # takeoff_shell_volume, using the same adjacency walk.
+      def takeoff_shell_contains?(component, other, faces, orientations)
+        # Bounds prefilter: disjoint or partly-overlapping shells cannot be
+        # nested, so skip the expensive per-triangle solid-angle sampling.
+        # This bounds the main-thread cost when a definition places many
+        # separate solids in the same scope.
+        return false unless takeoff_bounds_contained?(
+          takeoff_shell_bounds(component, faces), takeoff_shell_bounds(other, faces)
+        )
+
+        points = takeoff_shell_edge_points(component, faces)
+        points.any? do |origin|
+          takeoff_check_deadline!
+          angle = 0.0
+          other[:indices].each do |index|
+            shell_outer, inner_loops = faces[index]
+            flipped = orientations[index]
+            ([shell_outer] + inner_loops).each do |loop|
+              next if loop.length < 3
+
+              (1...(loop.length - 1)).each do |vertex|
+                triangle = [loop[0], loop[vertex], loop[vertex + 1]]
+                triangle = triangle.reverse if flipped
+                angle += takeoff_triangle_solid_angle(origin, *triangle)
+              end
+            end
+          end
+          angle.abs > 2.0 * Math::PI
+        end
+      end
+
+      # Signed solid angle (steradians) subtended by an oriented triangle at a
+      # point, via the atan2 formula. Its magnitude sums to 4*pi for an
+      # enclosing oriented surface and cancels to zero outside, including for
+      # points that lie exactly on a shared edge or vertex.
+      def takeoff_triangle_solid_angle(point, a, b, c)
+        av = (0..2).map { |axis| a[axis] - point[axis] }
+        bv = (0..2).map { |axis| b[axis] - point[axis] }
+        cv = (0..2).map { |axis| c[axis] - point[axis] }
+        determinant =
+          av[0] * (bv[1] * cv[2] - bv[2] * cv[1]) +
+          av[1] * (bv[2] * cv[0] - bv[0] * cv[2]) +
+          av[2] * (bv[0] * cv[1] - bv[1] * cv[0])
+        lengths = [av, bv, cv].map { |vec| Math.sqrt(vec.sum { |value| value * value }) }
+        return 0.0 if lengths.any?(&:zero?)
+
+        ab = (0..2).sum { |axis| av[axis] * bv[axis] }
+        bc = (0..2).sum { |axis| bv[axis] * cv[axis] }
+        ca = (0..2).sum { |axis| cv[axis] * av[axis] }
+        denominator = lengths[0] * lengths[1] * lengths[2] + ab * lengths[2] +
+                      bc * lengths[0] + ca * lengths[1]
+        2.0 * Math.atan2(determinant, denominator)
+      end
+
+      def takeoff_loop_volume(points)
+        (1...(points.length - 1)).sum do |vertex|
+          takeoff_tetrahedron(points[0], points[vertex], points[vertex + 1])
+        end
+      end
+
+      # Newell normal vector (not normalised): its direction is all the volume
+      # sign logic needs, and its magnitude is consistent with the polygon's
+      # own winding.
+      def takeoff_loop_normal(points)
+        normal = [0.0, 0.0, 0.0]
+        points.each_with_index do |point, index|
+          other = points[(index + 1) % points.length]
+          a = Array(point)
+          b = Array(other)
+          normal[0] += (a[1] - b[1]) * (a[2] + b[2])
+          normal[1] += (a[2] - b[2]) * (a[0] + b[0])
+          normal[2] += (a[0] - b[0]) * (a[1] + b[1])
+        end
+        normal
+      end
+
+      def takeoff_closed_shell?(faces)
+        counts = Hash.new(0)
+        faces.each do |outer, inner_loops|
+          takeoff_check_deadline!
+          ([outer] + inner_loops).each do |points|
+            next if points.length < 3
+
+            points.each_with_index do |point, index|
+              other = points[(index + 1) % points.length]
+              counts[[point, other].sort] += 1
+            end
+          end
+        end
+        !counts.empty? && counts.values.all? { |count| count == 2 }
+      end
+
+      # Return transformed loop points as arrays. Face#loops does not guarantee
+      # that the outer loop comes first, so identify it by outer_loop or
+      # Loop#outer? and treat the rest as openings. The number of opening loops
+      # read is bounded while enumerating, before any vertex coordinates are
+      # fetched: a face with more openings than the cap is flagged capped and
+      # contributes neither area nor volume, instead of silently measuring a
+      # prefix after walking every vertex of the full set.
+      def takeoff_face_loops(face, matrix)
+        outer = face.respond_to?(:outer_loop) ? face.outer_loop : nil
+        # Iterate the host loop collection directly with an early break rather
+        # than materialising all of its loops up front. The outer loop is
+        # identified by identity against Face#outer_loop; for hosts without
+        # that method it is the first loop reporting outer?.
+        loops = if face.respond_to?(:loops)
+                  face.loops
+                else
+                  [outer, *Array(face.respond_to?(:inner_loops) ? face.inner_loops : nil)].compact
+                end
+        capped = false
+        capped_reason = nil
+        outer_points = []
+        inner_points = []
+        openings_read = 0
+        loops.each do |loop|
+          is_outer = loop.equal?(outer) ||
+                     (outer.nil? && loop.respond_to?(:outer?) && loop.outer?)
+          # Once the opening cap is reached, stop pulling loops entirely: no
+          # further loop object is yielded and no further vertex is read. The
+          # outer loop is never skipped, even if it appears last.
+          if openings_read >= MAX_TAKEOFF_OPENINGS && !is_outer
+            capped = true
+            capped_reason ||= 'max_openings'
+            break
+          end
+          points, loop_capped = takeoff_loop_points(loop)
+          capped ||= loop_capped
+          capped_reason ||= 'max_loop_vertices' if loop_capped
+          transformed = points.map { |point| takeoff_apply_matrix(matrix, point) }
+          if !is_outer
+            openings_read += 1
+            inner_points << transformed if transformed.length >= 3
+          elsif transformed.length >= 3
+            outer_points = transformed
+          end
+        end
+        { outer: outer_points, inner: inner_points, capped: capped, capped_reason: capped_reason }
+      end
+
+      # Return transformed loop points as arrays, capped while enumerating so
+      # an unbounded host loop cannot be fully materialised first. The flag
+      # tells the caller the polygon was truncated and cannot be measured.
+      def takeoff_loop_points(loop)
+        vertices = loop.respond_to?(:vertices) ? loop.vertices : []
+        points = []
+        size = 0
+        vertices.each do |vertex|
+          size += 1
+          point = takeoff_endpoint(vertex)
+          if points.length < MAX_TAKEOFF_LOOP_VERTICES &&
+             point.respond_to?(:x) && point.respond_to?(:y) && point.respond_to?(:z)
+            points << point
+          end
+          break if size > MAX_TAKEOFF_LOOP_VERTICES
+        end
+        [points, size > points.length]
+      end
+
+      def takeoff_point_key(point)
+        [point.x.to_f, point.y.to_f, point.z.to_f]
+      end
+
+      def takeoff_tetrahedron(a, b, c)
+        ax, ay, az = Array(a)
+        bx, by, bz = Array(b)
+        cx, cy, cz = Array(c)
+        (
+          (ax * ((by * cz) - (bz * cy))) -
+          (ay * ((bx * cz) - (bz * cx))) +
+          (az * ((bx * cy) - (by * cx)))
+        ) / 6.0
       end
 
       def save_model(params)
