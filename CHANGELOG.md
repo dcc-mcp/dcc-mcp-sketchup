@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.0](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.3.4...v0.4.0) (2026-12-10)
+
+
+### Features
+
+* add read-only quantity takeoff by tag and material ([906ad0c](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/906ad0c1f038e069f3425594f3b9c0cdae6d1d7d))
+* add read-only quantity takeoff grouped by tag and material ([94770ea](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/94770ea5f0bd177336a9b4462678e4921a54fe55))
+
+
+### Bug Fixes
+
+* correct quantity takeoff host contract and bounded measures ([54287dc](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/54287dc2f343503111928c52dc068438e8006f27))
+* correct quantity takeoff inheritance, transforms, openings and bounds ([c6c894a](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/c6c894a88ef11b923342e1071648190b3b76537b))
+* correct takeoff coplanar shell volume and selection dedup ([a9745f6](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/a9745f62c7b0196b7ecea2a74940316bb3e7ee67))
+* correct takeoff instance budget and shell volume orientation ([e95e38d](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/e95e38d146691caf731d4bbc608398fab4560867))
+* correct takeoff nested shell volume and unresolved ancestor dedup ([36ca985](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/36ca98507aca984302f7a25d6dc1615db3def309))
+* correct takeoff placement budget and shell containment cost ([3ab440c](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/3ab440c824e169a1067fd750d569a2e88509e9cd))
+* correct takeoff placement, budget and default-tag handling ([d777909](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/d7779099b363d36698933299498a4ddf49f07ceb))
+* harden takeoff shell volume and enumeration bounds ([aa35966](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/aa359662b3eafa9c66c4dd6d5b1f2c5029b893c2))
+* **install:** preserve venv symlink path for --python interpreter ([b99567e](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/b99567ea85a96e16b9ffcc61cac621e5cc92be6c))
+* **install:** preserve venv symlink path for --python interpreter ([07502e2](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/07502e261ff55c911f9f0dde88f527a33b8a515e))
+* **install:** resolve parent symlinks when selecting --python venv ([a946a13](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/a946a13d18c7d10f0a71b222b1595967629c0dd8))
+* measure takeoff geometry in full 3D and dedupe selection ([77fb31c](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/77fb31c9b6a25dbbd86c468f2604f642bba9dc6c))
+* resolve nested instance takeoff paths and bound enumeration ([29096f1](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/29096f1964c4139ccaad9ad35d7ae0f29588e0b4))
+* share takeoff enumeration budget and flag traversal truncation ([8a0d952](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/8a0d9527983959d5551e46fc42685a3df27cd7a9))
+
 ## [0.3.4](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.3.3...v0.3.4) (2026-12-04)
 
 
