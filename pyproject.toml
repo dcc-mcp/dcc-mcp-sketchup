@@ -5,7 +5,7 @@ build-backend="hatchling.build"
 [project]
 name="dcc-mcp-sketchup"
 version="0.4.1"
-description="Production SketchUp adapter with an authenticated Ruby main-thread bridge for DCC-MCP"
+description="DCC Buddy for SketchUp — Edit SketchUp models through MCP and a Ruby bridge"
 readme="README.md"
 requires-python=">=3.9"
 license={text="MIT"}

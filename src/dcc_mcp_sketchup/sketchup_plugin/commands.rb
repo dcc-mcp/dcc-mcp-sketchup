@@ -1419,7 +1419,7 @@ module DccMcp
         name = optional_string(params['name']) || 'DCC-MCP Box'
         created = nil
         checks = []
-        with_operation('DCC-MCP Add Box') do
+        with_operation('DCC Buddy Add Box') do
           group = model.entities.add_group
           group.name = name
           points = [
@@ -1454,7 +1454,7 @@ module DccMcp
         name = optional_string(params['name']) || 'DCC-MCP Cylinder'
         created = nil
         checks = []
-        with_operation('DCC-MCP Add Cylinder') do
+        with_operation('DCC Buddy Add Cylinder') do
           group = model.entities.add_group
           group.name = name
           edges = group.entities.add_circle(center, [0, 0, 1], radius, segments)
@@ -1493,7 +1493,7 @@ module DccMcp
         name = optional_string(params['name']) || 'DCC-MCP Group'
         created = nil
         checks = []
-        with_operation('DCC-MCP Group Entities') do
+        with_operation('DCC Buddy Group Entities') do
           created = model.entities.add_group(entities)
           created.name = name
           identifier = persistent_id(created)
@@ -1527,7 +1527,7 @@ module DccMcp
         transformation *= Geom::Transformation.rotation(center, axis, degrees.degrees)
         transformation *= Geom::Transformation.scaling(center, *scale)
         checks = []
-        with_operation('DCC-MCP Transform Entity') do
+        with_operation('DCC Buddy Transform Entity') do
           unless model.entities.transform_entities(transformation, [entity])
             raise "SketchUp could not transform entity: #{persistent_id(entity)}"
           end
@@ -1556,7 +1556,7 @@ module DccMcp
 
         name = non_empty_string(params['name'], 'name')
         checks = []
-        with_operation('DCC-MCP Rename Entity') do
+        with_operation('DCC Buddy Rename Entity') do
           entity.name = name
           Verification.check_entity_present!(
             'entity.rename', checks, model, persistent_id(entity)
@@ -1572,7 +1572,7 @@ module DccMcp
         entities = root_entities(params['entity_ids'])
         ids = entities.map { |item| persistent_id(item) }
         checks = []
-        with_operation('DCC-MCP Erase Entities') do
+        with_operation('DCC Buddy Erase Entities') do
           model.entities.erase_entities(entities)
           Verification.check_absent!('entity.erase', checks, model, ids, 'entity')
         end
@@ -1611,7 +1611,7 @@ module DccMcp
 
         created = nil
         checks = []
-        with_operation('DCC-MCP Create Material') do
+        with_operation('DCC Buddy Create Material') do
           created = model.materials.add(name)
           apply_material_values(created, params)
           Verification.check_material!(
@@ -1644,7 +1644,7 @@ module DccMcp
         material = find_material(params['name'])
         expected_name = params.key?('new_name') ? non_empty_string(params['new_name'], 'new_name') : material.name.to_s
         checks = []
-        with_operation('DCC-MCP Update Material') do
+        with_operation('DCC Buddy Update Material') do
           if params.key?('new_name')
             new_name = non_empty_string(params['new_name'], 'new_name')
             existing = find_material(new_name, false)
@@ -1682,7 +1682,7 @@ module DccMcp
         end
 
         checks = []
-        with_operation('DCC-MCP Assign Material') do
+        with_operation('DCC Buddy Assign Material') do
           item.material = material if %w[front both].include?(side)
           item.back_material = material if %w[back both].include?(side)
           Verification.check_assigned_material!('materials.assign', checks, item, material, side)
@@ -1698,7 +1698,7 @@ module DccMcp
 
         name = material.name.to_s
         checks = []
-        with_operation('DCC-MCP Remove Material') do
+        with_operation('DCC Buddy Remove Material') do
           raise "SketchUp could not remove material: #{name}" unless model.materials.remove(material)
 
           Verification.check_material_absent!('materials.remove', checks, model, name)
@@ -1721,7 +1721,7 @@ module DccMcp
         created = nil
         checks = []
         expected_description = params['description'].to_s if params.key?('description')
-        with_operation('DCC-MCP Create Scene') do
+        with_operation('DCC Buddy Create Scene') do
           created = model.pages.add(name)
           created.description = params['description'].to_s if params.key?('description')
           if params.key?('include_in_animation') && created.respond_to?(:include_in_animation=)
@@ -1743,7 +1743,7 @@ module DccMcp
         expected_name = params.key?('new_name') ? non_empty_string(params['new_name'], 'new_name') : page.name.to_s
         expected_description = params['description'].to_s if params.key?('description')
         checks = []
-        with_operation('DCC-MCP Update Scene') do
+        with_operation('DCC Buddy Update Scene') do
           if params.key?('new_name')
             new_name = non_empty_string(params['new_name'], 'new_name')
             existing = find_scene(new_name, false)
@@ -1769,7 +1769,7 @@ module DccMcp
         page = find_scene(params['name'])
         name = page.name.to_s
         checks = []
-        with_operation('DCC-MCP Remove Scene') do
+        with_operation('DCC Buddy Remove Scene') do
           raise "SketchUp could not remove scene: #{name}" unless model.pages.erase(page)
 
           Verification.check_scene_absent!('scenes.remove', checks, model, name)
@@ -1792,7 +1792,7 @@ module DccMcp
         created = nil
         checks = []
         expected_visible = boolean(params['visible'], 'visible') if params.key?('visible')
-        with_operation('DCC-MCP Create Tag') do
+        with_operation('DCC Buddy Create Tag') do
           created = model.layers.add(name)
           created.visible = boolean(params['visible'], 'visible') if params.key?('visible')
           Verification.check_tag!('tags.create', checks, model, name, expected_visible)
@@ -1808,7 +1808,7 @@ module DccMcp
         raise ArgumentError, 'entity does not support tags' unless item.respond_to?(:layer=)
 
         checks = []
-        with_operation('DCC-MCP Assign Tag') do
+        with_operation('DCC Buddy Assign Tag') do
           item.layer = tag
           Verification.check_assigned_tag!('tags.assign', checks, item, tag)
         end
@@ -1824,7 +1824,7 @@ module DccMcp
 
         name = tag.name.to_s
         checks = []
-        with_operation('DCC-MCP Remove Tag') do
+        with_operation('DCC Buddy Remove Tag') do
           raise "SketchUp could not remove tag: #{name}" unless model.layers.remove(tag)
 
           Verification.check_tag_absent!('tags.remove', checks, model, name)
