@@ -68,7 +68,7 @@ module DccMcp
         'traversal' => 'traversal stops at entity, depth, shell, loop, opening and row limits; the entity limit bounds actual enumeration of roots, children and placement instances before the work is done, not just visited entities, and each resolved instance path is paid once by its placement so occurrences near the cap are not discarded; stop_reasons lists every limit actually hit; a truncated shell or one with unresolved face orientation contributes no volume; a deadline expiry raises instead of returning partial results, and selected descendants of a selected container are visited once; contributors_truncated marks rows whose contributor list was capped',
         'scope' => 'selection_ids limits traversal to the given entities and keeps their inherited tag/material and instance path; a definition child is resolved through every placing instance up to the model root, so nested instance transforms and tags are preserved; selecting a container and a descendant measures each full instance path once; otherwise the whole model root is traversed'
       }.freeze
-      ADAPTER_VERSION = '0.4.0' # x-release-please-version
+      ADAPTER_VERSION = '0.4.1' # x-release-please-version
       OPTION_KEY_PATTERN = /\A[a-z][a-z0-9_]{0,63}\z/.freeze
       PROBE_ENTRY_PATTERN = /\A[A-Z][A-Za-z0-9]*(?:::[A-Z][A-Za-z0-9]*)*[#.][A-Za-z_][A-Za-z0-9_]*[?!=]?\z/.freeze
       IMPORT_EXTENSIONS = %w[.3ds .dae .dwg .dxf .ifc .kmz .obj .skp .stl].freeze
