@@ -1,4 +1,9 @@
-# Install DCC-MCP SketchUp
+# Install DCC Buddy for SketchUp
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dcc-buddy-sketchup-icon-dark.svg">
+  <img align="right" src="docs/assets/dcc-buddy-sketchup-icon.svg" width="32" height="32" alt="">
+</picture>
 
 This runbook is the contract for agent-driven installation. The lifecycle command plans by
 default and uses stable exit codes: `0` success, `10` preflight, `20` acquire, `30` install,

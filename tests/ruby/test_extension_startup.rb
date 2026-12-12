@@ -67,7 +67,7 @@ class ExtensionStartupTest < Minitest::Test
       _stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, '-I', plugins, '-e', code)
       assert status.success?, stderr
       assert_match(
-        /host entering enabled extension loader.*DCC-MCP SketchUp failed to start:.*host resumed from enabled extension loader/m,
+        /host entering enabled extension loader.*DCC Buddy for SketchUp failed to start:.*host resumed from enabled extension loader/m,
         stderr
       )
       assert_includes stderr, 'explicit start raised: DCC-MCP SketchUp server not found:'

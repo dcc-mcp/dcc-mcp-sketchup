@@ -6,8 +6,8 @@ require 'extensions.rb'
 module DccMcp
   module SketchupAdapter
     unless file_loaded?(__FILE__)
-      extension = SketchupExtension.new('DCC-MCP', 'dcc_mcp_sketchup/main')
-      extension.description = 'Production SketchUp adapter for the DCC-MCP ecosystem.'
+      extension = SketchupExtension.new('DCC Buddy for SketchUp', 'dcc_mcp_sketchup/main')
+      extension.description = 'Production SketchUp adapter for the DCC Buddy ecosystem.'
       extension.version = '0.4.1' # x-release-please-version
       extension.creator = 'loonghao'
       extension.copyright = '2026 loonghao'

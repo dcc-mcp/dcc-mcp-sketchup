@@ -37,7 +37,7 @@ module DccMcp
       rescue BootstrapErrors::CaptureFailure => capture_error
         capture_error.message
       end
-      diagnostic = "DCC-MCP SketchUp failed to start: #{e.class}: #{e.message}; #{capture_outcome}"
+      diagnostic = "DCC Buddy for SketchUp failed to start: #{e.class}: #{e.message}; #{capture_outcome}"
       # Do not block SketchUp's document startup with a modal extension error.
       warn(diagnostic)
     end

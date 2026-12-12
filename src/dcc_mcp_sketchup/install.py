@@ -1067,7 +1067,7 @@ def plan(
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Manage the DCC-MCP SketchUp installation.")
+    parser = argparse.ArgumentParser(description="Manage the DCC Buddy for SketchUp installation.")
     subparsers = parser.add_subparsers(dest="verb", required=True)
     for verb in LIFECYCLE_VERBS:
         command = subparsers.add_parser(verb)
@@ -1168,7 +1168,7 @@ def print_report(report: dict[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(report, sort_keys=True, separators=(",", ":")))
         return
-    print(f"DCC-MCP SketchUp {report.get('verb')}: {report['status']}")
+    print(f"DCC Buddy for SketchUp {report.get('verb')}: {report['status']}")
     if report.get("plugins_dir"):
         print(f"Plugins: {report['plugins_dir']}")
     if report.get("installation_state"):
