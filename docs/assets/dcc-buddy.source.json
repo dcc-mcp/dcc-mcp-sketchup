@@ -1,0 +1,31 @@
+{
+  "product": "DCC Buddy",
+  "host": "sketchup",
+  "source": "dcc-mcp/artwork",
+  "revision": "93d5f7b55ddb6877c1e3857d3e64252e6b17d667",
+  "version": "0.2.0-rc.1",
+  "manifest": "studio/adapters/manifest.json",
+  "manifestSha256": "29e3a18cd433cdf2c53e8a2fc39cbd134d61b2cbda1989c59490e35a804f4e74",
+  "assets": [
+    {
+      "path": "docs/assets/dcc-mcp-sketchup.svg",
+      "source": "studio/adapters/sketchup/lockup-light.svg",
+      "sha256": "7381303dc22c161545972ba19f0e8f30067a1d1925114be4c0c25859679f502e"
+    },
+    {
+      "path": "docs/assets/dcc-mcp-sketchup-dark.svg",
+      "source": "studio/adapters/sketchup/lockup-dark.svg",
+      "sha256": "9c300918b12cc2d1ac38e65a000d7d7f5fd7dcfa1dd114fdf29bf173b3b36d02"
+    },
+    {
+      "path": "docs/assets/dcc-buddy-sketchup-icon.svg",
+      "source": "studio/adapters/sketchup/icon-light.svg",
+      "sha256": "c6a634ebe74c6bd780af71c8cc9e64e83f5e90a2bd546804832047114ef85acb"
+    },
+    {
+      "path": "docs/assets/dcc-buddy-sketchup-icon-dark.svg",
+      "source": "studio/adapters/sketchup/icon-dark.svg",
+      "sha256": "08ba94d454b725ef0e8bd80bfbc421c0e993a71f4f5f2abcdece8e981b2981f5"
+    }
+  ]
+}
