@@ -8,7 +8,7 @@ module DccMcp
     unless file_loaded?(__FILE__)
       extension = SketchupExtension.new('DCC Buddy for SketchUp', 'dcc_mcp_sketchup/main')
       extension.description = 'Production SketchUp adapter for the DCC Buddy ecosystem.'
-      extension.version = '0.4.1' # x-release-please-version
+      extension.version = '0.5.0' # x-release-please-version
       extension.creator = 'loonghao'
       extension.copyright = '2026 loonghao'
       Sketchup.register_extension(extension, true)

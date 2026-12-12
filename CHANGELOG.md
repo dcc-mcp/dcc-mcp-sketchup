@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.4.1...v0.5.0) (2026-12-12)
+
+
+### Features
+
+* refresh DCC Buddy branding for SketchUp ([8dc4e93](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/8dc4e9324a6eaa88e6dd737295de2d63542a1b80))
+* refresh DCC Buddy branding for SketchUp ([17d7a36](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/17d7a361776569b007f9c5f9a6641887b4d55da1))
+
 ## [0.4.1](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.4.0...v0.4.1) (2026-12-11)
 
 
