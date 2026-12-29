@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.5.0...v0.5.1) (2026-12-29)
+
+
+### Documentation
+
+* refresh the DCC Buddy host matrix and update the CI toolchain ([#31](https://github.com/dcc-mcp/dcc-mcp-sketchup/issues/31)) ([9ae33ca](https://github.com/dcc-mcp/dcc-mcp-sketchup/commit/9ae33cad6691aa1a00fefc720b1a5ddae4476388))
+
 ## [0.5.0](https://github.com/dcc-mcp/dcc-mcp-sketchup/compare/v0.4.1...v0.5.0) (2026-12-12)
 
 
