@@ -3,12 +3,13 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main, "release-please--branches--**"]
+    branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('-noop-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -16,13 +17,15 @@ permissions:
 
 jobs:
   test:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Test Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Gate macOS on PRs behind the ci:macos label; push to main and manual runs keep macOS.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
         python: ["3.9", "3.10", "3.11", "3.12"]
         exclude:
           - os: ubuntu-latest
@@ -47,6 +50,7 @@ jobs:
   # a hosted runner, so no host-level run is possible here. Do not describe this
   # job as host verification -- see compat_matrix.json#evidence_bound.
   ruby-extension:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Ruby ${{ matrix.ruby }} extension contract on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -72,6 +76,7 @@ jobs:
         run: ruby -e 'Dir["tests/ruby/test_*.rb"].sort.each { |file| require File.expand_path(file) }'
 
   lint-and-build:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
